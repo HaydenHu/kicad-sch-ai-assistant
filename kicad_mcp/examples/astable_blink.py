@@ -37,6 +37,7 @@ def build(output_path: str, mode: str = "gui") -> str:
     # Open the target schematic in eeschema before running this example.
     b = SchematicBridge(mode=mode)
     b.open(output_path, create=(mode != "gui"))
+    b.clear_schematic()  # idempotent: re-running never appends a second copy
 
     def w(a, c):
         """Draw one orthogonal wire between two (x, y) mm points."""

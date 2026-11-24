@@ -415,6 +415,19 @@ class SchematicBridge:
             result["pins"] = []
         return result
 
+    def clear_schematic(self) -> int:
+        """Remove every existing item from the open sheet (idempotent redraws).
+
+        Needed because the GUI API cannot create/open a document: re-running an
+        example against an already-open sheet would otherwise append a second
+        copy of every symbol and wire.
+        """
+        sch = self._sch()
+        items = list(sch.get_items())
+        if items:
+            sch.remove_items(items)
+        return len(items)
+
     def get_symbols(self) -> List[Dict[str, Any]]:
         return [self._sym_info(s) for s in self._sch().get_symbols()]
 

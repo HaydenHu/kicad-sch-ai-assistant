@@ -80,6 +80,9 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - 交叉耦合节点（双三极管多谐振荡器的 C1/C2）用真实导线连接，并在每个分支点 `add_junction`；两条不同网络的导线交叉时**不加**节点，表示不连接。示例原理图包含 12 个 junction、30 条 wire、0 个 label。
 - 电源符号（`VCC`/`GND`）与 `PWR_FLAG` 不要放在同一坐标，否则重叠；bridge 示例把 PWR_FLAG 放到总线末端之外的独立 x 上。所有电源符号与电阻/发射极的 T 型接入点都要 `add_junction`。
 - **junction 创建时机**：KiCad 只在「该坐标已有 ≥3 条导线端点」时才保留 junction；若在最后一条汇聚导线之前调用 `add_junction`，该节点会在保存时被静默丢弃。正确做法是先画完所有导线，最后统一加 junction；穿过式导线要在抽头点拆成两段，使节点落在公共端点。`bridge.add_junction` 文档与两个示例均已遵循。
+- **重复运行**：`bridge.clear_schematic()` 在绘制前清空当前页所有图元，两个示例都会调用，因此 GUI 模式重绘不会叠加出第二份符号/导线。
+- **旋转与引脚方向**：`Connector_Generic:Conn_01x02` 在 rotation=0 时引脚位于放置点左侧（x−5.08），rotation=180 时位于右侧。左侧 UART 接口用 180，右侧 A/B 总线接口用 0。`Device:LED` 默认 K 在左、A 在右；rotation=180 时相反，示例用它把 LED 阳极朝向限流电阻，避免交叉线。
+- 所有坐标必须是 1.27 mm 的整数倍，否则 ERC 会报 `endpoint_off_grid`（例如 94.0 应改为 93.98）。
 
 ## 测试
 
@@ -92,6 +95,13 @@ python -m kicad_mcp.examples.astable_blink --headless D:/Documents/KiCad/10.0/pr
 
 # 1c. 三极管自动收发 RS485（同样支持 GUI / --headless）
 python -m kicad_mcp.examples.rs485_auto_transceiver D:/Documents/KiCad/10.0/projects/rs485_auto.kicad_sch
+
+# 1d. 重复运行示例验证幂等（应始终得到 19 符号，而不是叠加）
+python -m kicad_mcp.examples.rs485_auto_transceiver --headless D:/Documents/KiCad/10.0/projects/rs485_auto.kicad_sch
+
+# 1e. RS485 电路要点：SP3485 3.3V、三极管自动方向、SM712 总线 TVS、
+#     LED1 电源/LED2 发送指示、中文说明含 9600–115200 bps 通信速率；
+#     ERC 0 违规、19 junction、42 wire、无符号重叠。
 
 # 2. ERC 校验（应为 0 违规）
 kicad-cli sch erc <生成的 .kicad_sch>
