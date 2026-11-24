@@ -2,7 +2,7 @@
     "$schema": "https://go.kicad.org/api/schemas/v1",
     "identifier": "com.github.haydenhu.sch-ai-assistant",
     "name": "Sch AI Pin Assistant",
-    "description": "AI-powered schematic symbol creation from datasheet pin diagrams.",
+    "description": "AI-powered schematic symbol creation from datasheet pin diagrams and footprint creation from dimension drawings.",
     "type": "plugin",
     "runtime": {
         "type": "python",
@@ -12,7 +12,7 @@
         {
             "identifier": "sch_ai_assistant",
             "name": "AI Pin Assistant",
-            "description": "Analyze chip datasheet pin diagrams with AI and generate KiCad schematic symbols",
+            "description": "Analyze pin diagrams and dimension drawings with AI to generate KiCad schematic symbols and footprints",
             "show-button": true,
             "scopes": ["symbol", "schematic", "pcb"],
             "entrypoint": "sch_ai_assistant.py",

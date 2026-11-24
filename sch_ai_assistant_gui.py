@@ -3,7 +3,7 @@ KiCad Sch AI Pin Assistant - GUI
 Layout: top bar | split left(chat+input+thumb) / right(pin table)
 """
 
-import base64, io, json, os, sys
+import base64, hashlib, io, json, os, sys
 from datetime import datetime
 
 import wx
@@ -24,16 +24,40 @@ class PinData:
         self.number = number; self.name = name; self.etype = etype
         self.shape = shape; self.side = side; self.index = index
 
+class PadData:
+    def __init__(self, number="", ptype="smd", shape="roundrect", x=0.0, y=0.0,
+                 width=1.0, height=1.0, drill=0.0, ratio=0.25):
+        self.number = number; self.ptype = ptype; self.shape = shape
+        self.x = x; self.y = y; self.width = width; self.height = height
+        self.drill = drill; self.ratio = ratio
+
+class FootprintData:
+    def __init__(self, name="NEW_FOOTPRINT", body_w=2.0, body_h=1.0, pads=None,
+                 courtyard=0.25, silk_width=0.12, counts=None, warnings=None,
+                 source="ai", pitch=0.0, cache_hit=False):
+        self.name = name; self.body_w = body_w; self.body_h = body_h
+        self.pads = pads if pads is not None else []
+        self.courtyard = courtyard; self.silk_width = silk_width
+        self.counts = counts if counts is not None else {}
+        self.warnings = list(warnings) if warnings else []
+        self.source = source; self.pitch = pitch; self.cache_hit = cache_hit
+
 ETYPE_CHOICES = ["passive","input","output","bidirectional","tri_state",
     "power_in","power_out","open_collector","open_emitter","no_connect","unspecified"]
 SHAPE_CHOICES = ["line","inverted","clock","inverted_clock",
     "input_low","clock_low","output_low","non_logic"]
 SIDE_CHOICES = ["left","right","top","bottom"]
+PAD_TYPE_CHOICES = ["smd","th"]
+PAD_SHAPE_CHOICES = ["roundrect","rect","circle","oval"]
 
 MODEL_PRESETS = {
     "agnes-2.5-flash": {
         "endpoint": "https://api.agnes-ai.cn/v1/chat/completions",
         "api_key": "sk-H6dvNuYBnFoRapkiRjvX06xvewuIjqXV3rlaxUTfZIsjNHty"
+    },
+    "agnes-3.0-flash": {
+        "endpoint": "https://api.agnes-ai.cn/v1/chat/completions",
+        "api_key": ""
     },
     "agnes-2.5-pro": {
         "endpoint": "https://api.agnes-ai.cn/v1/chat/completions",
@@ -241,6 +265,50 @@ class PinTableGrid(gridlib.Grid):
             self.SetReadOnly(i,0,True)
         self.AutoSize()
 
+class PadTableGrid(gridlib.Grid):
+    COLS = ["#","Pad No.","Type","Shape","X","Y","W","H","Drill","Ratio"]
+    def __init__(self, parent):
+        super().__init__(parent, style=wx.WANTS_CHARS)
+        self.CreateGrid(0, len(self.COLS))
+        for i, l in enumerate(self.COLS): self.SetColLabelValue(i, l)
+        widths = [30, 70, 65, 85, 60, 60, 60, 60, 60, 60]
+        for i, w in enumerate(widths): self.SetColSize(i, w)
+        self.SetRowLabelSize(30)
+        self.SetColAttr(2, self._attr(gridlib.GridCellChoiceEditor(PAD_TYPE_CHOICES)))
+        self.SetColAttr(3, self._attr(gridlib.GridCellChoiceEditor(PAD_SHAPE_CHOICES)))
+        for c in range(4, 9):
+            self.SetColAttr(c, self._attr(gridlib.GridCellFloatEditor(3, 6)))
+    def _attr(self, e): a = gridlib.GridCellAttr(); a.SetEditor(e); return a
+    def _f(self, row, col, default=0.0):
+        try: return float(self.GetCellValue(row, col))
+        except ValueError: return default
+    def get_pads(self):
+        pads = []
+        for r in range(self.GetNumberRows()):
+            num = self.GetCellValue(r,1).strip()
+            if not num: continue
+            pads.append(PadData(
+                number=num,
+                ptype=self.GetCellValue(r,2).strip() or "smd",
+                shape=self.GetCellValue(r,3).strip() or "roundrect",
+                x=self._f(r,4), y=self._f(r,5),
+                width=self._f(r,6,1.0), height=self._f(r,7,1.0),
+                drill=self._f(r,8), ratio=self._f(r,9,0.25)))
+        return pads
+    def set_pads(self, plist):
+        if self.GetNumberRows()>0: self.DeleteRows(0, self.GetNumberRows())
+        if not plist: return
+        self.AppendRows(len(plist))
+        for i, p in enumerate(plist):
+            self.SetCellValue(i,0,str(i+1)); self.SetCellValue(i,1,p.number)
+            self.SetCellValue(i,2,p.ptype if p.ptype in PAD_TYPE_CHOICES else "smd")
+            self.SetCellValue(i,3,p.shape if p.shape in PAD_SHAPE_CHOICES else "roundrect")
+            self.SetCellValue(i,4,f"{p.x:.3f}"); self.SetCellValue(i,5,f"{p.y:.3f}")
+            self.SetCellValue(i,6,f"{p.width:.3f}"); self.SetCellValue(i,7,f"{p.height:.3f}")
+            self.SetCellValue(i,8,f"{p.drill:.3f}"); self.SetCellValue(i,9,f"{p.ratio:.2f}")
+            self.SetReadOnly(i,0,True)
+        self.AutoSize()
+
 def _base64_encode(key):
     """Simple obfuscation for API key storage."""
     if not key:
@@ -269,6 +337,7 @@ class SchAiAssistantDialog(wx.Dialog):
         self._last_model = self._get_default_model()
         self.api_key = self._load_api_key()
         self._last_image_bytes = None
+        self._image_seq = 0  # increments whenever a new image is loaded
         self._load_default_model()
         # Initialize current API key early
         default_model = self._get_default_model()
@@ -300,9 +369,16 @@ class SchAiAssistantDialog(wx.Dialog):
         self.copy_btn.SetBackgroundColour(wx.Colour(39, 174, 96))  # green
         self.copy_btn.Bind(wx.EVT_BUTTON, self._on_copy_editor)
         top_bar.Add(self.copy_btn, 0, wx.RIGHT, 6)
+        self.fp_copy_btn = wx.Button(panel, label=T("copy_fp_editor"), size=(160,28))
+        self.fp_copy_btn.SetBackgroundColour(wx.Colour(39, 174, 96))  # green
+        self.fp_copy_btn.Bind(wx.EVT_BUTTON, self._on_copy_fp_editor)
+        top_bar.Add(self.fp_copy_btn, 0, wx.RIGHT, 6)
         self.save_btn = wx.Button(panel, label=T("save_sym"), size=(120,28))
         self.save_btn.Bind(wx.EVT_BUTTON, self._on_save_sym)
         top_bar.Add(self.save_btn, 0, wx.RIGHT, 6)
+        self.fp_save_btn = wx.Button(panel, label=T("save_fp"), size=(130,28))
+        self.fp_save_btn.Bind(wx.EVT_BUTTON, self._on_save_fp)
+        top_bar.Add(self.fp_save_btn, 0, wx.RIGHT, 6)
         self.export_btn = wx.Button(panel, label=T("export_json"), size=(100,28))
         self.export_btn.Bind(wx.EVT_BUTTON, self._on_export_json)
         top_bar.Add(self.export_btn, 0)
@@ -343,7 +419,16 @@ class SchAiAssistantDialog(wx.Dialog):
         r_btn.SetToolTip("Analyze image and extract pins to table")
         r_btn.SetBackgroundColour(wx.Colour(255, 215, 0))  # gold
         r_btn.Bind(wx.EVT_BUTTON, self._on_analyze)
-        btn_row.Add(r_btn, 0)
+        btn_row.Add(r_btn, 0, wx.RIGHT, 4)
+        fp_btn = wx.Button(self.chat_panel, label=T("fp_recog"), size=(90,24))
+        fp_btn.SetToolTip("Analyze dimension drawing and extract pads to table")
+        fp_btn.SetBackgroundColour(wx.Colour(255, 165, 0))  # orange
+        fp_btn.Bind(wx.EVT_BUTTON, self._on_analyze_fp)
+        btn_row.Add(fp_btn, 0, wx.RIGHT, 4)
+        fp_force_btn = wx.Button(self.chat_panel, label=T("fp_force_recog"), size=(100,24))
+        fp_force_btn.SetToolTip(T("fp_force_hint"))
+        fp_force_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_analyze_fp(e, force=True))
+        btn_row.Add(fp_force_btn, 0)
         input_inner.Add(btn_row, 0, wx.BOTTOM, 2)
         prompt_row = wx.BoxSizer(wx.HORIZONTAL)
         self.prompt_text = wx.TextCtrl(self.chat_panel, value="", style=wx.TE_MULTILINE|wx.TE_PROCESS_ENTER, size=(-1, 60))
@@ -357,21 +442,34 @@ class SchAiAssistantDialog(wx.Dialog):
         chat_sizer.Add(input_row, 0, wx.EXPAND|wx.ALL, 4)
         self.chat_panel.SetSizer(chat_sizer)
 
-        # Right: Pin table
+        # Right: tabbed tables (symbol pins / footprint pads)
         right_panel = wx.Panel(self.splitter)
-        right_panel.SetMinSize(wx.Size(220,0))
+        right_panel.SetMinSize(wx.Size(300,0))
         rs = wx.BoxSizer(wx.VERTICAL)
-        lbl = wx.StaticText(right_panel, label=T("extracted_pins") + ":")
-        rs.Add(lbl, 0, wx.BOTTOM, 4)
-        self.pin_grid = PinTableGrid(right_panel)
-        rs.Add(self.pin_grid, 1, wx.EXPAND)
+        self.table_nb = wx.Notebook(right_panel)
+
+        pin_page = wx.Panel(self.table_nb)
+        ps = wx.BoxSizer(wx.VERTICAL)
+        ps.Add(wx.StaticText(pin_page, label=T("extracted_pins") + ":"), 0, wx.BOTTOM, 4)
+        self.pin_grid = PinTableGrid(pin_page)
+        ps.Add(self.pin_grid, 1, wx.EXPAND)
+        pin_page.SetSizer(ps)
+
+        pad_page = wx.Panel(self.table_nb)
+        gs = wx.BoxSizer(wx.VERTICAL)
+        gs.Add(wx.StaticText(pad_page, label=T("extracted_pads") + ":"), 0, wx.BOTTOM, 4)
+        self.pad_grid = PadTableGrid(pad_page)
+        gs.Add(self.pad_grid, 1, wx.EXPAND)
+        pad_page.SetSizer(gs)
+
+        self.table_nb.AddPage(pin_page, T("tab_sym"))
+        self.table_nb.AddPage(pad_page, T("tab_fp"))
+        rs.Add(self.table_nb, 1, wx.EXPAND)
         right_panel.SetSizer(rs)
 
         self.splitter.SplitVertically(self.chat_panel, right_panel, -420)
         main_sizer.Add(self.splitter, 1, wx.EXPAND|wx.ALL, 4)
         panel.SetSizer(main_sizer)
-
-        self._create_settings_dlg()
 
         accel = wx.AcceleratorTable([(wx.ACCEL_CTRL, ord("V"), wx.ID_PASTE)])
         self.SetAcceleratorTable(accel)
@@ -386,11 +484,12 @@ class SchAiAssistantDialog(wx.Dialog):
         panel.SetDropTarget(DropTarget(self._load_file))
 
     def _create_settings_dlg(self):
-        """Create the settings dialog with API and Symbol settings."""
+        """Create the settings dialog with API, Symbol and Footprint settings."""
         self.settings_dlg = wx.Dialog(self, title=T("settings_title"),
             style=wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER)
-        self.settings_dlg.SetSize((420, 700))
-        pan = wx.Panel(self.settings_dlg)
+        self.settings_dlg.SetSize((440, 920))
+        pan = wx.ScrolledWindow(self.settings_dlg)
+        pan.SetScrollbars(1, 1, 440, 920)
         sz = wx.BoxSizer(wx.VERTICAL)
 
         # ── API Settings Section ──
@@ -469,6 +568,27 @@ class SchAiAssistantDialog(wx.Dialog):
         self.show_names_cb.SetValue(True)
         s_sz.Add(self.show_names_cb, 0, wx.LEFT|wx.BOTTOM, 8)
         sz.Add(s_sz, 0, wx.EXPAND|wx.ALL, 8)
+
+        # ── Footprint Settings Section ──
+        fb = wx.StaticBox(pan, label=T("footprint_settings"))
+        f_sz = wx.StaticBoxSizer(fb, wx.VERTICAL)
+
+        f_sz.Add(wx.StaticText(fb, label=T("fp_name")+":"), 0, wx.TOP|wx.LEFT, 6)
+        self.fp_name_ctrl = wx.TextCtrl(fb, value="NEW_FOOTPRINT")
+        f_sz.Add(self.fp_name_ctrl, 0, wx.EXPAND|wx.ALL, 4)
+
+        def _fp_spin(label_key, attr, value, lo, hi, inc, digits=3):
+            f_sz.Add(wx.StaticText(fb, label=T(label_key)), 0, wx.TOP|wx.LEFT, 6)
+            ctl = wx.SpinCtrlDouble(fb, value=str(value), min=lo, max=hi, inc=inc)
+            ctl.SetDigits(digits)
+            f_sz.Add(ctl, 0, wx.EXPAND|wx.ALL, 4)
+            setattr(self, attr, ctl)
+
+        _fp_spin("body_width", "fp_body_w_ctrl", 2.0, 0.1, 200.0, 0.1)
+        _fp_spin("body_height", "fp_body_h_ctrl", 1.0, 0.1, 200.0, 0.1)
+        _fp_spin("courtyard_margin", "fp_cy_ctrl", 0.25, 0.0, 5.0, 0.05, 2)
+        _fp_spin("silk_width", "fp_silk_ctrl", 0.12, 0.01, 1.0, 0.01, 2)
+        sz.Add(f_sz, 0, wx.EXPAND|wx.ALL, 8)
 
         # ── Dialog Buttons ──
         bb = wx.StdDialogButtonSizer()
@@ -643,6 +763,14 @@ class SchAiAssistantDialog(wx.Dialog):
         """Open settings dialog."""
         self.settings_dlg.ShowModal()
 
+    def _mark_image_loaded(self, png_bytes):
+        """Track the currently displayed image so stale analyses are ignored."""
+        self._image_seq += 1
+        fp_hash = hashlib.sha256(png_bytes).hexdigest()[:12]
+        _log(f"[IMAGE] seq={self._image_seq} sha256={fp_hash} bytes={len(png_bytes)}")
+        if self._image_seq > 1:
+            self._add_msg("system", T("image_updated", h=fp_hash))
+
     def _on_paste(self, event):
         _log("[PASTE] start")
         success = False
@@ -673,6 +801,7 @@ class SchAiAssistantDialog(wx.Dialog):
             self.thumb.set_image(self._last_image_bytes)
             self.thumb.Show(); self.chat_panel.Layout()
             self._add_msg("system", T("image_pasted"))
+            self._mark_image_loaded(self._last_image_bytes)
             _log("[PASTE] success, thumbnail shown")
         else:
             _log("[PASTE] failed - no image on clipboard")
@@ -692,6 +821,7 @@ class SchAiAssistantDialog(wx.Dialog):
                 self.thumb.set_image(png_bytes)
                 self.thumb.Show(); self.chat_panel.Layout()
                 self._add_msg("system", T("image_loaded", name=os.path.basename(path)))
+                self._mark_image_loaded(png_bytes)
                 _log("[FILE] success")
             else:
                 wx.MessageBox(T("unsupported_format"), "Error", wx.ICON_ERROR)
@@ -769,6 +899,122 @@ class SchAiAssistantDialog(wx.Dialog):
         self.pin_grid.set_pins(pins)
         self._add_msg("ai", f"Found {len(pins)} pins: {si}")
         wx.MessageBox(T("success_pins", n=len(pins), s=si), "Done", wx.ICON_INFORMATION)
+
+    # ── Footprint (dimension drawing) workflow ──
+
+    def _on_analyze_fp(self, event, force=False):
+        """Analyze the currently displayed drawing and extract pads."""
+        # Always use the thumbnail as the source of truth: it is updated by
+        # Paste / File / drag-drop. Do not consume-and-clear the fallback
+        # buffer here, otherwise a subsequent recognition can run on stale
+        # image data after the thumbnail changes.
+        image_bytes = self.thumb.get_png()
+        if not image_bytes or len(image_bytes) <= 10:
+            image_bytes = self._last_image_bytes
+        if not image_bytes or len(image_bytes) <= 10:
+            wx.MessageBox(T("no_image_fp"), "No Image", wx.ICON_WARNING)
+            return
+        seq = self._image_seq
+        fp_hash = hashlib.sha256(image_bytes).hexdigest()[:12]
+        _log(f"[FP_ANALYZE] start seq={seq} sha256={fp_hash} force={force}")
+        self._add_msg("system", T("analyzing_fp"))
+        import threading
+        threading.Thread(target=self._do_fp_analysis,
+                         args=(image_bytes, force, seq), daemon=True).start()
+
+    def _do_fp_analysis(self, image_bytes, force, seq):
+        """Background thread: analyze dimension drawing."""
+        if not self.api_key:
+            wx.CallAfter(lambda: (self._remove_last_msg(), self._add_msg("ai", T("no_api_key"))))
+            return
+        try:
+            from sch_ai_assistant import analyze_dimension_diagram
+            endpoint = self.endpoint_ctrl.GetValue().strip() or "https://api.agnes-ai.cn/v1/chat/completions"
+            model = self.model_choice.GetValue().strip() or "agnes-2.5-flash"
+            b64 = base64.b64encode(image_bytes).decode("utf-8")
+            fp = analyze_dimension_diagram(self.api_key, model, endpoint, b64, force=force)
+            wx.CallAfter(lambda: self._on_fp_analysis_result(fp, seq))
+        except Exception as e:
+            import traceback
+            _log(f"[FP_ANALYZE] EXCEPTION: {e}\n{traceback.format_exc()}")
+            def show_err(): self._remove_last_msg(); wx.MessageBox(f"Analysis failed:\n{e}", "Error", wx.ICON_ERROR)
+            wx.CallAfter(show_err)
+
+    def _on_fp_analysis_result(self, fp, seq):
+        """Called on main thread after footprint geometry is extracted."""
+        if seq != self._image_seq:
+            _log(f"[FP_ANALYZE] ignore stale result seq={seq}, current={self._image_seq}")
+            return
+        try: self._remove_last_msg()
+        except Exception: pass
+        self.pad_grid.set_pads(fp.pads)
+        # Push AI-derived geometry into settings so the user can fine-tune it
+        self.fp_name_ctrl.SetValue(str(fp.name or "NEW_FOOTPRINT"))
+        self.fp_body_w_ctrl.SetValue(min(max(round(float(fp.body_w), 3), 0.1), 200.0))
+        self.fp_body_h_ctrl.SetValue(min(max(round(float(fp.body_h), 3), 0.1), 200.0))
+        self.table_nb.SetSelection(1)
+        n = len(fp.pads)
+        counts = getattr(fp, "counts", {}) or {}
+        src = T("fp_src_vision") if getattr(fp, "source", "ai") == "vision" else T("fp_src_ai")
+        cached = T("fp_cached") if getattr(fp, "cache_hit", False) else ""
+        if counts and any(counts.values()):
+            cinfo = ", ".join(f"{k}={v}" for k, v in counts.items() if v)
+            summary = T("fp_summary", n=n, w=fp.body_w, h=fp.body_h, s=cinfo,
+                        src=src, p=getattr(fp, "pitch", 0) or 0, cache=cached)
+        else:
+            summary = T("success_pads", n=n, w=fp.body_w, h=fp.body_h) + cached
+        self._add_msg("ai", summary)
+        warnings = list(getattr(fp, "warnings", []) or [])
+        if warnings:
+            warn_text = "\n".join(warnings)
+            self._add_msg("system", T("fp_warn", s=warn_text))
+            wx.MessageBox(T("fp_warn", s=warn_text), T("fp_warn_title"), wx.ICON_WARNING)
+        elif n:
+            wx.MessageBox(summary, "Done", wx.ICON_INFORMATION)
+        else:
+            wx.MessageBox(T("no_pads"), "No Pads", wx.ICON_WARNING)
+
+    def _get_fp_data(self):
+        """Build FootprintData from the current table + settings."""
+        name = self.fp_name_ctrl.GetValue().strip() or "NEW_FOOTPRINT"
+        name = "".join(c if (c.isalnum() or c in "_-.") else "_" for c in name)
+        return FootprintData(
+            name=name,
+            body_w=self.fp_body_w_ctrl.GetValue(),
+            body_h=self.fp_body_h_ctrl.GetValue(),
+            pads=self.pad_grid.get_pads(),
+            courtyard=self.fp_cy_ctrl.GetValue(),
+            silk_width=self.fp_silk_ctrl.GetValue(),
+        )
+
+    def _on_copy_fp_editor(self, event):
+        fp = self._get_fp_data()
+        if not fp.pads:
+            wx.MessageBox(T("no_pads_grid"), "Error", wx.ICON_ERROR); return
+        try:
+            from sch_ai_assistant import generate_footprint_items
+            txt = generate_footprint_items(fp)
+            if wx.TheClipboard.Open():
+                wx.TheClipboard.SetData(wx.TextDataObject(txt)); wx.TheClipboard.Close()
+            self._add_msg("system", T("copied_fp", n=len(fp.pads)))
+        except Exception as e:
+            wx.MessageBox(str(e), "Error", wx.ICON_ERROR)
+
+    def _on_save_fp(self, event):
+        fp = self._get_fp_data()
+        if not fp.pads:
+            wx.MessageBox(T("no_pads_grid"), "Error", wx.ICON_ERROR); return
+        try:
+            from sch_ai_assistant import generate_kicad_footprint
+            txt = generate_kicad_footprint(fp, name=fp.name)
+            with wx.FileDialog(self, "Save", defaultFile=f"{fp.name}.kicad_mod",
+                               wildcard="KiCad Footprint (*.kicad_mod)|*.kicad_mod",
+                               style=wx.FD_SAVE|wx.FD_OVERWRITE_PROMPT) as dlg:
+                if dlg.ShowModal() == wx.ID_OK:
+                    with open(dlg.GetPath(), "w", encoding="utf-8") as f: f.write(txt)
+                    self._add_msg("system", T("saved", path=dlg.GetPath()))
+        except Exception as e:
+            wx.MessageBox(str(e), "Error", wx.ICON_ERROR)
 
     def _do_chat(self, prompt):
         """Background thread: API call, GUI updates via wx.CallAfter."""

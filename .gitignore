@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 debug.log
 settings.json
+.footprint_cache.json
+.workbuddy/
