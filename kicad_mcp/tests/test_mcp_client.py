@@ -30,6 +30,9 @@ async def main():
             names = [t.name for t in tools.tools]
             print("TOOLS:", len(names))
             assert "kicad_status" in names and "place_symbol" in names
+            for fp_tool in ("set_symbol_footprint", "assign_symbol_footprints",
+                            "get_symbol_footprints", "search_footprints"):
+                assert fp_tool in names, fp_tool
 
             def parse(result):
                 text = result.content[0].text
@@ -53,6 +56,16 @@ async def main():
             }))
             print("PLACE:", r.get("reference"), r.get("value"), r.get("lib_id"))
             assert r.get("reference") == "R7"
+
+            r = parse(await session.call_tool("set_symbol_footprint", {
+                "reference": "R7", "footprint": "Resistor_SMD:R_0603_1608Metric",
+            }))
+            print("FOOTPRINT:", r.get("ok"), r.get("footprint"))
+            assert r.get("ok")
+
+            r = parse(await session.call_tool("get_symbol_footprints", {}))
+            print("FOOTPRINTS:", r.get("footprints"))
+            assert r["footprints"].get("R7") == "Resistor_SMD:R_0603_1608Metric"
 
             r = parse(await session.call_tool("add_wire", {
                 "x1": 100, "y1": 96.19, "x2": 100, "y2": 88.9,

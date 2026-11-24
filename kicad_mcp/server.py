@@ -110,6 +110,36 @@ def search_symbols(query: str, limit: int = 30) -> str:
         return _err(e)
 
 
+@mcp.tool()
+def list_footprint_libraries(nickname: str = "", limit: int = 40) -> str:
+    """List available footprint lib_ids, optionally filtered by library nickname.
+
+    Args:
+        nickname: e.g. 'Resistor_SMD', 'Capacitor_SMD', 'Package_SO'.
+        limit: Maximum results.
+    """
+    try:
+        ids = _get_bridge().list_footprints(nickname, limit=limit)
+        return _ok({"ok": True, "count": len(ids), "footprints": ids})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def search_footprints(query: str, limit: int = 30) -> str:
+    """Search footprint libraries by substring, e.g. '0603', 'SOT-23', 'Resistor_SMD:R_'.
+
+    Args:
+        query: Substring or 'nickname:substring'.
+        limit: Maximum results.
+    """
+    try:
+        ids = _get_bridge().search_footprints(query, limit=limit)
+        return _ok({"ok": True, "count": len(ids), "footprints": ids})
+    except Exception as e:
+        return _err(e)
+
+
 # ------------------------------------------------------------------- document
 @mcp.tool()
 def create_schematic(path: str) -> str:
@@ -169,6 +199,7 @@ def place_symbol(
     reference: str = "",
     value: str = "",
     rotation: int = 0,
+    footprint: str = "",
 ) -> str:
     """Place a symbol from a library at (x, y) millimetres.
 
@@ -178,12 +209,14 @@ def place_symbol(
         reference: Optional reference designator, e.g. 'R1', 'Q1'.
         value: Optional value, e.g. '10k', 'BC547'.
         rotation: 0/90/180/270 degrees.
+        footprint: Optional footprint lib_id, e.g. 'Resistor_SMD:R_0603_1608Metric'.
     Returns: placed symbol info including pin numbers/names and their absolute
     positions (when available), useful for planning wires.
     """
     try:
         r = _get_bridge().place_symbol(
-            lib_id, x, y, reference or None, value or None, rotation
+            lib_id, x, y, reference or None, value or None, rotation,
+            footprint or None,
         )
         r["ok"] = True
         return _ok(r)
@@ -212,6 +245,46 @@ def set_symbol_value(reference: str, value: str) -> str:
     try:
         changed = _get_bridge().set_value(reference, value)
         return _ok({"ok": changed, "reference": reference, "value": value})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def set_symbol_footprint(reference: str, footprint: str) -> str:
+    """Assign a footprint lib_id to a placed symbol by reference designator.
+
+    Args:
+        reference: e.g. 'R1'.
+        footprint: e.g. 'Resistor_SMD:R_0603_1608Metric'. Empty string clears it.
+    """
+    try:
+        changed = _get_bridge().set_footprint(reference, footprint)
+        return _ok({"ok": changed, "reference": reference, "footprint": footprint})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def assign_symbol_footprints(assignments: Dict[str, str]) -> str:
+    """Assign footprints to many symbols in one call, keyed by reference.
+
+    Example: {"R1": "Resistor_SMD:R_0603_1608Metric",
+              "C1": "Capacitor_SMD:C_0603_1608Metric",
+              "U1": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"}
+    """
+    try:
+        results = _get_bridge().assign_footprints(assignments)
+        return _ok({"ok": True, "assigned": results})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def get_symbol_footprints() -> str:
+    """Return the Footprint field of every symbol on the current schematic."""
+    try:
+        fps = _get_bridge().get_footprints()
+        return _ok({"ok": True, "count": len(fps), "footprints": fps})
     except Exception as e:
         return _err(e)
 

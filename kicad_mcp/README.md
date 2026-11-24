@@ -69,7 +69,37 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 
 绘制：`place_symbol`、`set_symbol_value`、`get_symbols`、`add_wire`、`add_junction`、`add_label`、`add_text`、`add_no_connect`
 
+封装分配：`set_symbol_footprint`、`assign_symbol_footprints`、`get_symbol_footprints`；封装查找：`list_footprint_libraries`、`search_footprints`
+
 校验：`get_netlist`、`get_schematic_sexp`
+
+## 封装分配（通过 IPC API）
+
+全部通过 KiCad 原理图 IPC 写入符号的 `Footprint` 字段，不是改文件：
+
+```python
+# 放置时直接带封装
+place_symbol("Device:R", 50.8, 50.8, reference="R1", value="10k",
+             footprint="Resistor_SMD:R_0603_1608Metric")
+
+# 给已放置的符号分配
+set_symbol_footprint("C1", "Capacitor_SMD:C_0603_1608Metric")
+
+# 批量分配
+assign_symbol_footprints({
+    "U1": "Package_SO:JEITA_SOIC-8_3.9x4.9mm_P1.27mm",
+    "Q1": "Package_TO_SOT_THT:TO-92",
+    "D1": "Package_TO_SOT_SMD:SOT-23",
+    "J1": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+})
+
+# 查找可用封装
+search_footprints("SOIC-8")      # -> Package_SO:JEITA_SOIC-8_3.9x4.9mm_P1.27mm ...
+list_footprint_libraries("LED_SMD")
+get_symbol_footprints()          # -> {"R1": "Resistor_SMD:R_0603_1608Metric", ...}
+```
+
+封装字段会随 `save_schematic` 写入 `.kicad_sch` 的 `(property "Footprint" "…")`，可直接用于 PCB 同步。GUI 模式下每次调用都会在 eeschema 里实时更新。
 
 ## 用法要点
 

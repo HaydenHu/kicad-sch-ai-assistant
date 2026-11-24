@@ -100,6 +100,7 @@ class SchematicBridge:
         self._doc = None
         self._path: Optional[str] = None
         self._loaded_libs = False
+        self._loaded_fp_libs = False
         self._owns_doc = False
 
     # ------------------------------------------------------------------ lifecycle
@@ -286,17 +287,31 @@ class SchematicBridge:
         self.close()
 
     # ------------------------------------------------------------------ libraries
-    def _ensure_libs(self):
-        if not self._loaded_libs:
-            # The GUI loads symbol libraries itself; LoadAllLibraries/WaitForLibraries
+    def _ensure_libs(self, library_type: str = "symbol"):
+        """Load symbol or footprint libraries (headless only; GUI loads itself)."""
+        from kipy.proto.common.types.library_types_pb2 import LibraryType
+
+        ltype = LibraryType.LT_FOOTPRINT if library_type == "footprint" else LibraryType.LT_SYMBOL
+        loaded_attr = "_loaded_fp_libs" if library_type == "footprint" else "_loaded_libs"
+        if not getattr(self, loaded_attr, False):
+            # The GUI loads libraries itself; LoadAllLibraries/WaitForLibraries
             # are headless-only RPCs and return an error in GUI mode.
             if self.mode == "headless":
-                from kipy.proto.common.types.library_types_pb2 import LibraryType
-
                 k = self._ensure_kicad()
-                k.load_all_libraries(LibraryType.LT_SYMBOL)
-                k.wait_for_libraries(LibraryType.LT_SYMBOL, timeout_s=60.0)
-            self._loaded_libs = True
+                try:
+                    k.load_all_libraries(ltype)
+                except Exception:
+                    pass  # already loading / loaded by this server
+                try:
+                    k.wait_for_libraries(ltype, timeout_s=60.0)
+                except Exception:
+                    # The status RPC occasionally times out on 10.99 even
+                    # though libraries are loaded. Probe once; if identifiers
+                    # come back, the timeout is harmless.
+                    probe = k.get_library_items(ltype, ())
+                    if not probe:
+                        raise
+            setattr(self, loaded_attr, True)
 
     def search_symbols(self, query: str, limit: int = 30) -> List[str]:
         """Search all symbol libraries by substring (case-insensitive).
@@ -308,10 +323,10 @@ class SchematicBridge:
         query_l = query.lower()
         if ":" in query and query.split(":", 1)[0]:
             nick, _, rest = query.partition(":")
-            ids = self.list_symbols(nick, limit=5000)
+            ids = self.list_symbols(nick, limit=100000)
             pool = [s for s in ids if rest.lower() in s.lower()]
         else:
-            pool = self.list_symbols("", limit=5000)
+            pool = self.list_symbols("", limit=100000)
             pool = [s for s in pool if query_l in s.lower()]
         return pool[:limit]
 
@@ -328,6 +343,32 @@ class SchematicBridge:
                 break
         return out
 
+    def list_footprints(self, nickname: str = "", limit: int = 50) -> List[str]:
+        """List footprint lib_ids available in KiCad, optionally by nickname."""
+        k = self._ensure_kicad()
+        self._ensure_libs("footprint")
+        ids = k.get_library_footprints([nickname] if nickname else ())
+        out: List[str] = []
+        for lib_id in ids:
+            s = str(lib_id)
+            if s and s not in out:
+                out.append(s)
+            if len(out) >= limit:
+                break
+        return out
+
+    def search_footprints(self, query: str, limit: int = 30) -> List[str]:
+        """Search footprint libraries by substring or 'nickname:substring'."""
+        query_l = query.lower()
+        if ":" in query and query.split(":", 1)[0]:
+            nick, _, rest = query.partition(":")
+            pool = [f for f in self.list_footprints(nick, limit=100000)
+                    if rest.lower() in f.lower()]
+        else:
+            pool = [f for f in self.list_footprints("", limit=100000)
+                    if query_l in f.lower()]
+        return pool[:limit]
+
     # ------------------------------------------------------------------ placement
     def _sch(self):
         if self._schematic is None:
@@ -342,8 +383,14 @@ class SchematicBridge:
         ref: Optional[str] = None,
         value: Optional[str] = None,
         rotation: int = 0,
+        footprint: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Place a symbol from a library. rotation in {0,90,180,270}."""
+        """Place a symbol from a library. rotation in {0,90,180,270}.
+
+        ``footprint`` is an optional full lib_id such as
+        ``Resistor_SMD:R_0603_1608Metric`` and is written into the symbol's
+        Footprint field in the same IPC update.
+        """
         self._ensure_libs()
         sch = self._sch()
         orient = {
@@ -377,6 +424,9 @@ class SchematicBridge:
         if value is not None:
             sym.value_field.text.value = value
             dirty = True
+        if footprint is not None:
+            sym.footprint_field.text.value = footprint
+            dirty = True
         if dirty:
             try:
                 sch.update_items(sym)
@@ -397,6 +447,7 @@ class SchematicBridge:
             "id": str(sym.id),
             "reference": sym.reference_field.text.value,
             "value": sym.value_field.text.value,
+            "footprint": sym.footprint_field.text.value,
             "lib_id": lib_id,
             "x_mm": round(sym.position.x / 1_000_000, 3),
             "y_mm": round(sym.position.y / 1_000_000, 3),
@@ -465,6 +516,36 @@ class SchematicBridge:
                     pass
                 return True
         return False
+
+    def set_footprint(self, reference: str, footprint: str) -> bool:
+        """Assign a footprint lib_id to an already-placed symbol by reference.
+
+        Pass an empty string to clear the field.  Returns False if the
+        reference does not exist on the current sheet.
+        """
+        for sym in self._sch().get_symbols():
+            if sym.reference_field.text.value == reference:
+                sym.footprint_field.text.value = footprint
+                try:
+                    self._sch().update_items(sym)
+                except (AttributeError, ValueError, NotImplementedError):
+                    # 10.99 UpdateItemsResponse may not unpack; update still applies.
+                    pass
+                return True
+        return False
+
+    def assign_footprints(self, assignments: Dict[str, str]) -> Dict[str, bool]:
+        """Assign several footprints at once, keyed by reference designator."""
+        return {ref: self.set_footprint(ref, fp) for ref, fp in assignments.items()}
+
+    def get_footprints(self) -> Dict[str, str]:
+        """Return {reference: footprint lib_id} for all symbols with an assignment."""
+        out: Dict[str, str] = {}
+        for sym in self._sch().get_symbols():
+            fp = sym.footprint_field.text.value
+            if fp:
+                out[sym.reference_field.text.value] = fp
+        return out
 
     def add_wire(self, x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> str:
         line = SchematicLine()
