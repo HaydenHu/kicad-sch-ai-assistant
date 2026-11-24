@@ -4,3 +4,5 @@ debug.log
 settings.json
 .footprint_cache.json
 .workbuddy/
+
+*.rpt
