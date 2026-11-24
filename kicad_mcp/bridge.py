@@ -462,6 +462,14 @@ class SchematicBridge:
         return str(created.id)
 
     def add_junction(self, x: float, y: float) -> str:
+        """Add a junction at (x, y) mm.
+
+        KiCad only persists a junction when at least three wire endpoints are
+        already present at that coordinate.  Create ALL wires first, then add
+        junctions as a final pass; adding a junction before the last wire that
+        meets there will silently drop it on save.  Split through-wires at the
+        tap point so the junction sits on shared wire endpoints.
+        """
         j = Junction()
         j.position = _vec(x, y)
         return str(self._sch().create_items(j)[0].id)

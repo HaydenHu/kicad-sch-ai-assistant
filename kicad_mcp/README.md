@@ -21,6 +21,7 @@ kicad_mcp/
   server.py     FastMCP 工具定义（stdio / streamable-http）
   _vendor/kipy/ 官方 kicad-python（GitLab master，含完整 schematic proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
+  examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
   tests/test_mcp_client.py    MCP 协议端到端测试
 ```
 
@@ -78,6 +79,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - 电源网络建议加 `power:PWR_FLAG` 以免 ERC 报 `power_pin_not_driven`。
 - 交叉耦合节点（双三极管多谐振荡器的 C1/C2）用真实导线连接，并在每个分支点 `add_junction`；两条不同网络的导线交叉时**不加**节点，表示不连接。示例原理图包含 12 个 junction、30 条 wire、0 个 label。
 - 电源符号（`VCC`/`GND`）与 `PWR_FLAG` 不要放在同一坐标，否则重叠；bridge 示例把 PWR_FLAG 放到总线末端之外的独立 x 上。所有电源符号与电阻/发射极的 T 型接入点都要 `add_junction`。
+- **junction 创建时机**：KiCad 只在「该坐标已有 ≥3 条导线端点」时才保留 junction；若在最后一条汇聚导线之前调用 `add_junction`，该节点会在保存时被静默丢弃。正确做法是先画完所有导线，最后统一加 junction；穿过式导线要在抽头点拆成两段，使节点落在公共端点。`bridge.add_junction` 文档与两个示例均已遵循。
 
 ## 测试
 
@@ -87,6 +89,9 @@ python -m kicad_mcp.examples.astable_blink D:/Documents/KiCad/10.0/projects/asta
 
 # 1b. 无头模式（无界面）：适合后台/自动化
 python -m kicad_mcp.examples.astable_blink --headless D:/Documents/KiCad/10.0/projects/astable_blink.kicad_sch
+
+# 1c. 三极管自动收发 RS485（同样支持 GUI / --headless）
+python -m kicad_mcp.examples.rs485_auto_transceiver D:/Documents/KiCad/10.0/projects/rs485_auto.kicad_sch
 
 # 2. ERC 校验（应为 0 违规）
 kicad-cli sch erc <生成的 .kicad_sch>
