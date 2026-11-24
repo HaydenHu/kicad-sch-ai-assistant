@@ -86,6 +86,53 @@ async def main():
             print("NETLIST:", r.get("count"), [n["name"] for n in r.get("nets", [])])
 
             await session.call_tool("close_schematic", {})
+
+            # ---- PCB toolchain over the same MCP session ----
+            pcb_path = os.path.join(os.environ.get("TEMP", "/tmp"), "mcp_pcb_test.kicad_pcb")
+            if os.path.exists(pcb_path):
+                os.remove(pcb_path)
+            r = parse(await session.call_tool("create_pcb", {"path": pcb_path}))
+            print("CREATE PCB:", r.get("ok"))
+            assert r.get("ok")
+
+            r = parse(await session.call_tool("place_footprint", {
+                "lib_id": "Resistor_SMD:R_0603_1608Metric", "x": 100, "y": 100,
+                "reference": "R1", "value": "1k",
+            }))
+            print("PLACE FP:", r.get("reference"), r.get("value"))
+            assert r.get("reference") == "R1"
+
+            r = parse(await session.call_tool("assign_pad_net", {
+                "reference": "R1", "pad": "1", "net": "VCC",
+            }))
+            assert r.get("ok")
+            r = parse(await session.call_tool("add_track", {
+                "x1": 100, "y1": 100, "x2": 110, "y2": 100, "net": "VCC",
+            }))
+            assert r.get("ok")
+            r = parse(await session.call_tool("add_via", {
+                "x": 110, "y": 100, "net": "VCC",
+            }))
+            assert r.get("ok")
+            r = parse(await session.call_tool("add_board_shape", {
+                "kind": "segment", "points": [[90, 90], [120, 90]], "layer": "Edge.Cuts",
+            }))
+            assert r.get("ok")
+            r = parse(await session.call_tool("add_board_text", {
+                "text": "TEST", "x": 105, "y": 92,
+            }))
+            assert r.get("ok")
+
+            r = parse(await session.call_tool("save_pcb", {}))
+            print("SAVE PCB:", r.get("ok"), os.path.getsize(pcb_path) if os.path.exists(pcb_path) else 0)
+            assert r.get("ok")
+
+            r = parse(await session.call_tool("get_pcb_info", {}))
+            print("PCB INFO:", r.get("footprints"), "fps /", r.get("nets"), "nets")
+            assert r.get("footprints") == 1 and "VCC" in r.get("nets", [])
+
+            r = parse(await session.call_tool("get_board_items", {}))
+            assert len(r.get("tracks", [])) == 1 and len(r.get("vias", [])) == 1
     print("MCP CLIENT TEST PASSED")
 
 

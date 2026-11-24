@@ -25,11 +25,13 @@ from mcp.server.fastmcp import FastMCP
 
 from . import compat
 from .bridge import IpcUnavailable, SchematicBridge
+from .pcb_bridge import BoardBridge
 
 mcp = FastMCP("kicad-schematic")
 
 # One active bridge per server process. MCP clients call tools sequentially.
 _bridge: Optional[SchematicBridge] = None
+_pcb_bridge: Optional[BoardBridge] = None
 _env: Optional[compat.KiCadEnv] = None
 # "gui" (default): draw live in the eeschema window the user has open.
 # "headless": private kicad-cli api-server, no visible window.
@@ -53,6 +55,18 @@ def _get_bridge() -> SchematicBridge:
             )
         _bridge = SchematicBridge(mode=_mode)
     return _bridge
+
+
+def _get_pcb_bridge() -> BoardBridge:
+    global _pcb_bridge
+    if _pcb_bridge is None:
+        env = _env_check()
+        if not env["mcp_enabled"]:
+            raise RuntimeError(
+                "KiCad PCB MCP is DISABLED: " + env["disabled_reason"]
+            )
+        _pcb_bridge = BoardBridge(mode=_mode)
+    return _pcb_bridge
 
 
 def _ok(data: Any) -> str:
@@ -367,6 +381,239 @@ def get_schematic_sexp() -> str:
     """Get the active schematic as KiCad S-expression text (for inspection)."""
     try:
         return _get_bridge().get_schematic_text()
+    except Exception as e:
+        return _err(e)
+
+
+# ------------------------------------------------------------------------ PCB
+@mcp.tool()
+def create_pcb(path: str) -> str:
+    """Create a new empty .kicad_pcb and make it the active board.
+
+    GUI mode needs pcbnew open with the target board, so use --mode headless
+    for creating new boards, then open the result in pcbnew to watch edits.
+    """
+    try:
+        r = _get_pcb_bridge().open(path, create=True)
+        return _ok({"ok": True, **r})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def open_pcb(path: str) -> str:
+    """Attach to an existing PCB (headless) or verify it is open in pcbnew (GUI)."""
+    try:
+        r = _get_pcb_bridge().open(path, create=False)
+        return _ok({"ok": True, **r})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def save_pcb(path: str = "") -> str:
+    """Save the active board, optionally to a new path."""
+    try:
+        saved = _get_pcb_bridge().save(path or None)
+        return _ok({"ok": True, "path": saved})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def get_pcb_info() -> str:
+    """Return board summary: layer count, footprints, tracks, vias, nets, mode."""
+    try:
+        return _ok({"ok": True, **_get_pcb_bridge().board_info()})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def clear_pcb() -> str:
+    """Remove every item from the active board (use before a fresh layout)."""
+    try:
+        n = _get_pcb_bridge().clear_board()
+        return _ok({"ok": True, "removed": n})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def place_footprint(
+    lib_id: str,
+    x: float,
+    y: float,
+    reference: str = "",
+    value: str = "",
+    rotation: float = 0,
+    layer: str = "F.Cu",
+) -> str:
+    """Place a footprint from KiCad's footprint library at (x, y) millimetres.
+
+    Args:
+        lib_id: e.g. 'Resistor_SMD:R_0603_1608Metric'.
+        reference/value: optional reference designator and value.
+        rotation: degrees.
+        layer: 'F.Cu' (default) or 'B.Cu'.
+    """
+    try:
+        r = _get_pcb_bridge().place_footprint(
+            lib_id, x, y, reference or None, value or None, rotation, layer
+        )
+        return _ok({"ok": True, **r})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def get_footprints() -> str:
+    """List all footprints on the active board with position, pads and nets."""
+    try:
+        fps = _get_pcb_bridge().get_footprints()
+        return _ok({"ok": True, "count": len(fps), "footprints": fps})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def set_footprint_position(reference: str, x: float, y: float) -> str:
+    """Move a footprint by reference designator to (x, y) mm."""
+    try:
+        moved = _get_pcb_bridge().set_footprint_position(reference, x, y)
+        return _ok({"ok": moved, "reference": reference, "x": x, "y": y})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def set_footprint_rotation(reference: str, rotation: float) -> str:
+    """Rotate a footprint by reference designator (degrees)."""
+    try:
+        changed = _get_pcb_bridge().set_footprint_rotation(reference, rotation)
+        return _ok({"ok": changed, "reference": reference, "rotation": rotation})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def set_footprint_value(reference: str, value: str) -> str:
+    """Change a footprint's value field by reference designator."""
+    try:
+        changed = _get_pcb_bridge().set_footprint_value(reference, value)
+        return _ok({"ok": changed, "reference": reference, "value": value})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def assign_pad_net(reference: str, pad: str, net: str) -> str:
+    """Assign a net name to one pad of a placed footprint.
+
+    Use this after importing a schematic netlist, or to build simple boards
+    directly via IPC.  Net names are created on first use by KiCad.
+    """
+    try:
+        changed = _get_pcb_bridge().assign_pad_net(reference, pad, net)
+        return _ok({"ok": changed, "reference": reference, "pad": pad, "net": net})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def add_track(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    layer: str = "F.Cu",
+    width: float = 0.25,
+    net: str = "",
+) -> str:
+    """Draw a straight copper track segment between two points (mm).
+
+    Args:
+        layer: 'F.Cu' or 'B.Cu' (or another copper layer name).
+        width: track width in mm.
+        net: optional net name; leave empty for an unconnected track.
+    """
+    try:
+        tid = _get_pcb_bridge().add_track(x1, y1, x2, y2, layer, width, net)
+        return _ok({"ok": True, "id": tid})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def add_via(
+    x: float,
+    y: float,
+    net: str = "",
+    diameter: float = 0.6,
+    drill: float = 0.3,
+) -> str:
+    """Place a through via at (x, y) mm with optional net, diameter and drill."""
+    try:
+        vid = _get_pcb_bridge().add_via(x, y, net, diameter, drill)
+        return _ok({"ok": True, "id": vid})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def add_board_shape(
+    kind: str,
+    points: list,
+    layer: str = "F.SilkS",
+    width: float = 0.12,
+    filled: bool = False,
+) -> str:
+    """Draw a board graphic: 'segment', 'rect' or 'circle'.
+
+    Args:
+        kind: shape type.
+        points: [[x1,y1],[x2,y2]] in mm (centre + edge for circle).
+        layer: 'Edge.Cuts' for board outline, 'F.SilkS' etc.
+        width: line width in mm; filled applies to rect/circle.
+    """
+    try:
+        sid = _get_pcb_bridge().add_board_shape(kind, points, layer, width, filled)
+        return _ok({"ok": True, "id": sid})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def add_board_text(
+    text: str,
+    x: float,
+    y: float,
+    layer: str = "F.SilkS",
+    size: float = 1.0,
+) -> str:
+    """Place free text on a board layer (e.g. silkscreen) at (x, y) mm."""
+    try:
+        tid = _get_pcb_bridge().add_board_text(text, x, y, layer, size)
+        return _ok({"ok": True, "id": tid})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def get_board_items() -> str:
+    """List tracks, vias and text on the active board."""
+    try:
+        return _ok({"ok": True, **_get_pcb_bridge().get_board_items()})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def get_netlist_pcb() -> str:
+    """Return net names currently present on the active board."""
+    try:
+        nets = [n.name for n in _get_pcb_bridge()._brd().get_nets()]
+        return _ok({"ok": True, "count": len(nets), "nets": nets})
     except Exception as e:
         return _err(e)
 

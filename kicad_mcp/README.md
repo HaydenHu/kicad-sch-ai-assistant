@@ -1,14 +1,14 @@
-# KiCad 原理图 MCP Server
+# KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 40 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
-| KiCad 版本 | 原理图 IPC API | MCP 状态 |
+| KiCad 版本 | 原理图 / PCB IPC API | MCP 状态 |
 |---|---|---|
-| **10.99**（11.0 预览） | 完整（PlaceSymbolFromLibrary / CreateItems / Netlist / headless api-server） | ✅ 启用 |
+| **10.99**（11.0 预览） | 完整（PlaceSymbolFromLibrary / PlaceFootprintFromLibrary / CreateItems / Netlist / headless api-server） | ✅ 启用 |
 | **11.0+** | 完整 | ✅ 启用 |
-| **10.x** | 无（无 `kicad-cli api-server`、无原理图 RPC） | ❌ 自动禁用，工具返回明确原因 |
+| **10.x** | 无（无 `kicad-cli api-server`、无原理图/PCB RPC） | ❌ 自动禁用，工具返回明确原因 |
 
 启动时通过 `kicad_status` 工具查看当前状态和选中的 KiCad。可在多个版本共存时自动选最高可用版本；也可用 `KICAD_CLI` 环境变量指定。
 
@@ -17,12 +17,14 @@
 ```
 kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
-  bridge.py     GUI / headless 两种 IPC 连接 + 原理图操作封装
-  server.py     FastMCP 工具定义（stdio / streamable-http）
-  _vendor/kipy/ 官方 kicad-python（GitLab master，含完整 schematic proto binding）
+  bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
+  pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
+  server.py       FastMCP 工具定义（stdio / streamable-http，40 工具）
+  _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
-  tests/test_mcp_client.py    MCP 协议端到端测试
+  examples/pcb_rc_filter.py   RC 滤波 PCB（DRC 0 违规）
+  tests/test_mcp_client.py    MCP 协议端到端测试（原理图 + PCB）
 ```
 
 Python 依赖（装在插件运行环境）：`mcp>=1.9,<2`、`pynng`、`protobuf`、`zstandard`、`grpcio-tools`（仅用于从 KiCad `.proto` 生成绑定，运行时不需要）。vendored kipy 自带 27 个完整 pb2，无需运行时 protoc。
@@ -101,6 +103,25 @@ get_symbol_footprints()          # -> {"R1": "Resistor_SMD:R_0603_1608Metric", .
 
 封装字段会随 `save_schematic` 写入 `.kicad_sch` 的 `(property "Footprint" "…")`，可直接用于 PCB 同步。GUI 模式下每次调用都会在 eeschema 里实时更新。
 
+## PCB 绘制（通过 IPC API）
+
+所有 PCB 工具同样走 KiCad IPC，不写 S-expression。板管理：`create_pcb`、`open_pcb`、`save_pcb`、`get_pcb_info`、`clear_pcb`。绘制：`place_footprint`、`set_footprint_position`、`set_footprint_rotation`、`set_footprint_value`、`assign_pad_net`、`add_track`、`add_via`、`add_board_shape`、`add_board_text`；查询：`get_footprints`、`get_board_items`、`get_netlist_pcb`、`search_footprints`。
+
+```python
+create_pcb("D:/projects/demo.kicad_pcb")
+place_footprint("Resistor_SMD:R_0603_1608Metric", 100, 100, reference="R1", value="1k")
+assign_pad_net("R1", "1", "VCC")
+add_track(100, 100, 110, 100, layer="F.Cu", width=0.25, net="VCC")
+add_via(110, 100, net="VCC")
+add_board_shape("segment", [[90,90],[120,90]], layer="Edge.Cuts", width=0.1)
+add_board_text("HELLO", 105, 92, layer="F.SilkS")
+save_pcb()
+```
+
+完整示例：`python -m kicad_mcp.examples.pcb_rc_filter D:/projects/rc.kicad_pcb --headless`，生成板经 `kicad-cli pcb drc` 验证为 **0 违规、0 未连接焊盘**。
+
+**GUI 实时模式注意**：PCB 的 GUI 模式连接的是**已打开 pcbnew 窗口**的 IPC，不是 eeschema——只开着原理图编辑器时 PCB 工具会提示先在 pcbnew 打开目标板。典型用法是先用 headless 创建/打开板文件，然后在 pcbnew 打开它，再用 `--mode gui` 调用工具实时看到封装/走线逐条出现。
+
 ## 用法要点
 
 - 所有坐标单位为 **mm**，使用 1.27 mm 网格，导线端点必须与引脚/标签精确重合才建立连接。
@@ -136,7 +157,11 @@ python -m kicad_mcp.examples.rs485_auto_transceiver --headless D:/Documents/KiCa
 # 2. ERC 校验（应为 0 违规）
 kicad-cli sch erc <生成的 .kicad_sch>
 
-# 3. MCP 协议端到端
+# 2b. PCB 示例（DRC 应为 0 违规）
+python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
+kicad-cli pcb drc <生成的 .kicad_pcb>
+
+# 3. MCP 协议端到端（40 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 
