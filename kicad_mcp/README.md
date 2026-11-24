@@ -17,7 +17,7 @@
 ```
 kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
-  bridge.py     headless kicad-cli api-server 生命周期 + 原理图操作封装
+  bridge.py     GUI / headless 两种 IPC 连接 + 原理图操作封装
   server.py     FastMCP 工具定义（stdio / streamable-http）
   _vendor/kipy/ 官方 kicad-python（GitLab master，含完整 schematic proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
@@ -25,6 +25,16 @@ kicad_mcp/
 ```
 
 Python 依赖（装在插件运行环境）：`mcp>=1.9,<2`、`pynng`、`protobuf`、`zstandard`、`grpcio-tools`（仅用于从 KiCad `.proto` 生成绑定，运行时不需要）。vendored kipy 自带 27 个完整 pb2，无需运行时 protoc。
+
+## 绘制模式：GUI（默认）与 headless
+
+`SchematicBridge(mode="gui")`（默认）直接连接**已打开的 eeschema 窗口**自身的 IPC server，放置/连线/节点会实时显示在界面上，能看到整个绘制过程。使用条件：
+
+- `kicad_common.json` 中 `api.enable_server = true`（10.99/11 默认开启）。
+- 在 eeschema 中**先打开目标原理图**，再调用工具；GUI 不支持通过 IPC 新建/打开文档。
+- GUI 不支持 `LoadAllLibraries`（库由 GUI 自己加载），bridge 已自动跳过。
+
+`SchematicBridge(mode="headless")` 启动私有 `kicad-cli api-server`，适合无人值守/后台调用（例如 MCP stdio 服务），但看不到界面。示例：`python -m kicad_mcp.examples.astable_blink --headless`。
 
 ## 启动
 
@@ -66,13 +76,17 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - `get_symbol_pins(lib_id)` 返回库符号引脚的相对坐标，**绝对位置 = 放置点 + 相对坐标**（Y 方向同号）。
 - 库符号引脚相对坐标示例：`Device:R` pin1=(0,-3.81)、pin2=(0,+3.81)；`BC547` C=(+2.54,-5.08)、B=(-5.08,0)、E=(+2.54,+5.08)；`Device:LED` K=(-3.81,0)、A=(+3.81,0)。
 - 电源网络建议加 `power:PWR_FLAG` 以免 ERC 报 `power_pin_not_driven`。
-- 交叉耦合节点用短导线 stub + 同名 `add_label` 连接，可避免长导线交叉。
+- 交叉耦合节点（双三极管多谐振荡器的 C1/C2）用真实导线连接，并在每个分支点 `add_junction`；两条不同网络的导线交叉时**不加**节点，表示不连接。示例原理图包含 12 个 junction、30 条 wire、0 个 label。
+- 电源符号（`VCC`/`GND`）与 `PWR_FLAG` 不要放在同一坐标，否则重叠；bridge 示例把 PWR_FLAG 放到总线末端之外的独立 x 上。所有电源符号与电阻/发射极的 T 型接入点都要 `add_junction`。
 
 ## 测试
 
 ```bash
-# 1. 画双三极管多谐振荡器（保存到 D:/Documents/KiCad/10.0/projects/astable_blink.kicad_sch）
-python -m kicad_mcp.examples.astable_blink
+# 1a. GUI 模式（默认）：先在 eeschema 打开目标原理图，再执行；过程实时可见
+python -m kicad_mcp.examples.astable_blink D:/Documents/KiCad/10.0/projects/astable_blink.kicad_sch
+
+# 1b. 无头模式（无界面）：适合后台/自动化
+python -m kicad_mcp.examples.astable_blink --headless D:/Documents/KiCad/10.0/projects/astable_blink.kicad_sch
 
 # 2. ERC 校验（应为 0 违规）
 kicad-cli sch erc <生成的 .kicad_sch>
@@ -86,4 +100,5 @@ python -m kicad_mcp.tests.test_mcp_client
 - 10.99 的 API 在连续放置同类符号时会丢失 `lib_id` 的库昵称（`bridge.place_symbol` 已自动修复为完整 `lib_id`）。
 - 10.99 的 `CreateItems`/`UpdateItems` 响应有时返回非 `Any` 的 item（vendored kipy 的 `unpack_any` 已做兼容处理）。
 - headless server 是单文档、单连接的事件驱动服务；启动有约 6 秒预热（`bridge` 已内置等待与单次连接策略）。
+- GUI 模式的 IPC 文档不能通过 API 关闭；`bridge.close()` 只断开客户端连接，不会关掉用户的 eeschema 窗口。
 - KiCad 10 上没有原理图 IPC，本 MCP 会明确禁用并提示升级，而不会退化为文件生成。

@@ -31,6 +31,9 @@ mcp = FastMCP("kicad-schematic")
 # One active bridge per server process. MCP clients call tools sequentially.
 _bridge: Optional[SchematicBridge] = None
 _env: Optional[compat.KiCadEnv] = None
+# "gui" (default): draw live in the eeschema window the user has open.
+# "headless": private kicad-cli api-server, no visible window.
+_mode = "gui"
 
 
 def _env_check() -> Dict[str, Any]:
@@ -48,7 +51,7 @@ def _get_bridge() -> SchematicBridge:
             raise RuntimeError(
                 "KiCad schematic MCP is DISABLED: " + env["disabled_reason"]
             )
-        _bridge = SchematicBridge()
+        _bridge = SchematicBridge(mode=_mode)
     return _bridge
 
 
@@ -71,6 +74,7 @@ def kicad_status() -> str:
     try:
         s = _env_check()
         s["ok"] = True
+        s["draw_mode"] = _mode
         return _ok(s)
     except Exception as e:
         return _err(e)
@@ -303,7 +307,16 @@ def main():
         help="MCP transport (default: stdio)",
     )
     parser.add_argument("--port", type=int, default=8000, help="HTTP port")
+    parser.add_argument(
+        "--mode",
+        choices=["gui", "headless"],
+        default="gui",
+        help="gui: draw live in the open eeschema window (default); headless: no window",
+    )
     args = parser.parse_args()
+
+    global _mode
+    _mode = args.mode
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")

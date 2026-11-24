@@ -2,8 +2,21 @@
 
 All schematic operations go through the official KiCad IPC API (via the
 vendored ``kipy``).  There is deliberately **no** file-parsing / S-expression
-writing path: schematics are created and edited by the running KiCad API
-server (headless ``kicad-cli api-server``), then saved through ``Schematic.save``.
+writing path: schematics are created and edited by a running KiCad instance,
+then saved through ``Schematic.save``.
+
+Two connection modes are supported:
+
+``mode="gui"`` (default)
+    Connect to the graphical eeschema window via KiCad's own IPC socket.
+    Every placed symbol, wire and junction is drawn live on screen, so the
+    user can watch the whole construction.  Requires eeschema to be running
+    with the target schematic open (``api.enable_server`` must be true, the
+    KiCad 10.99/11 default).
+
+``mode="headless"``
+    Start a private ``kicad-cli api-server`` subprocess.  Useful for unattended
+    runs (e.g. MCP over stdio) but no window is shown.
 
 KiCad 10 has no ``api-server`` subcommand and no schematic RPCs, so
 :class:`SchematicBridge` refuses to start there (see :mod:`compat`).
@@ -70,11 +83,14 @@ class SchematicBridge:
         b.close()
     """
 
-    def __init__(self, cli_path: Optional[str] = None):
+    def __init__(self, cli_path: Optional[str] = None, mode: str = "gui"):
         env = compat.detect()
         if not env.mcp_enabled or env.selected is None:
             raise IpcUnavailable(env.disabled_reason or "Schematic IPC unavailable")
 
+        if mode not in ("gui", "headless"):
+            raise ValueError("mode must be 'gui' or 'headless'")
+        self.mode = mode
         self.env = env
         self.selected = env.selected
         self._cli = cli_path or self.selected.cli
@@ -84,6 +100,7 @@ class SchematicBridge:
         self._doc = None
         self._path: Optional[str] = None
         self._loaded_libs = False
+        self._owns_doc = False
 
     # ------------------------------------------------------------------ lifecycle
     def _start_server(self, file_path: Optional[str] = None):
@@ -133,9 +150,26 @@ class SchematicBridge:
         self._kicad = KiCad.from_client(client)
         return self._kicad
 
+    def _connect_gui(self):
+        """Connect to the running eeschema window's own IPC server (no subprocess).
+
+        The GUI starts its API server from ``api.enable_server`` in
+        ``kicad_common.json`` and listens on the platform-default socket
+        (``ipc://<temp>/kicad/api.sock`` on Windows).  We only attach as a
+        client; KiCad stays visible and redraws every API change live.
+        """
+        k = KiCad(timeout_ms=15000)
+        # Ping here so connection errors surface immediately, not on first edit.
+        k.ping()
+        self._kicad = k
+        return k
+
     def _ensure_kicad(self):
         if self._kicad is None:
-            self._start_server()
+            if self.mode == "gui":
+                self._connect_gui()
+            else:
+                self._start_server()
         return self._kicad
 
     def version(self) -> Dict[str, Any]:
@@ -148,16 +182,61 @@ class SchematicBridge:
         }
 
     def open(self, path: str, create: bool = True) -> Dict[str, Any]:
-        """Open (or create) a schematic document in the headless server.
+        """Open (or create) a schematic document.
 
-        The headless server holds one document per process, so we tear down any
-        previous session first.  New files use ``CreateDocument``; existing
-        files are pre-loaded by starting the server with the file path.
+        GUI mode
+            Attach to the already-open eeschema window.  KiCad's GUI cannot
+            create/open documents over IPC, so ``path`` must name the
+            schematic that is currently open in eeschema.  We verify that by
+            comparing the project/name; a clear error is raised otherwise.
+
+        Headless mode
+            The server holds one document per process.  New files use
+            ``CreateDocument``; existing ones are pre-loaded at startup.
         """
         path = os.path.abspath(path)
-        is_new = create and not os.path.exists(path)
         self.close()  # stop any previous server + connection
 
+        if self.mode == "gui":
+            k = self._connect_gui()
+            docs = list(k.get_open_documents(DocumentType.DOCTYPE_SCHEMATIC))
+            if not docs:
+                raise RuntimeError(
+                    "No schematic is open in the eeschema GUI. Open "
+                    f"{path} in eeschema first, then run this tool again."
+                )
+            # GUI document specifiers carry project name/path but no file path.
+            # Check that the open project points at the requested directory and
+            # the sheet name matches the requested file stem.
+            target = os.path.splitext(os.path.basename(path))[0]
+            matches = []
+            for d in docs:
+                try:
+                    proj = d.project
+                    proj_dir = proj.path
+                    proj_name = proj.name
+                except Exception:
+                    proj_dir, proj_name = "", ""
+                if os.path.normcase(os.path.abspath(proj_dir)) == os.path.normcase(
+                    os.path.abspath(os.path.dirname(path))
+                ) and proj_name == target:
+                    matches.append(d)
+            if not matches:
+                open_info = [
+                    f"{getattr(d.project, 'name', '?')} @ {getattr(d.project, 'path', '?')}"
+                    for d in docs
+                ]
+                raise RuntimeError(
+                    f"The eeschema GUI has a different schematic open "
+                    f"({'; '.join(open_info)}). Open {path} there first."
+                )
+            self._doc = matches[0]
+            self._schematic = k.get_schematic()
+            self._path = path
+            self._owns_doc = False
+            return {"path": path, "created": False, "mode": "gui"}
+
+        is_new = create and not os.path.exists(path)
         k = self._start_server(file_path=None if is_new else path)
         if is_new:
             self._doc = k.create_document(path, DocumentType.DOCTYPE_SCHEMATIC)
@@ -169,10 +248,13 @@ class SchematicBridge:
 
         self._schematic = k.get_schematic()
         self._path = path
-        return {"path": path, "created": is_new}
+        self._owns_doc = is_new
+        return {"path": path, "created": is_new, "mode": "headless"}
 
     def close_document(self):
-        if self._doc is not None and self._kicad is not None:
+        # Only headless-created documents may be closed from the API. GUI
+        # documents belong to the user's eeschema window and must stay open.
+        if self._owns_doc and self._doc is not None and self._kicad is not None:
             try:
                 self._kicad.close_document(self._doc)
             except Exception:
@@ -180,6 +262,7 @@ class SchematicBridge:
         self._doc = None
         self._schematic = None
         self._path = None
+        self._owns_doc = False
 
     def close(self):
         self.close_document()
@@ -205,11 +288,14 @@ class SchematicBridge:
     # ------------------------------------------------------------------ libraries
     def _ensure_libs(self):
         if not self._loaded_libs:
-            from kipy.proto.common.types.library_types_pb2 import LibraryType
+            # The GUI loads symbol libraries itself; LoadAllLibraries/WaitForLibraries
+            # are headless-only RPCs and return an error in GUI mode.
+            if self.mode == "headless":
+                from kipy.proto.common.types.library_types_pb2 import LibraryType
 
-            k = self._ensure_kicad()
-            k.load_all_libraries(LibraryType.LT_SYMBOL)
-            k.wait_for_libraries(LibraryType.LT_SYMBOL, timeout_s=60.0)
+                k = self._ensure_kicad()
+                k.load_all_libraries(LibraryType.LT_SYMBOL)
+                k.wait_for_libraries(LibraryType.LT_SYMBOL, timeout_s=60.0)
             self._loaded_libs = True
 
     def search_symbols(self, query: str, limit: int = 30) -> List[str]:

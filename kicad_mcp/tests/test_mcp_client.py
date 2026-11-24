@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client
 async def main():
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "kicad_mcp.server", "--transport", "stdio"],
+        args=["-m", "kicad_mcp.server", "--transport", "stdio", "--mode", "headless"],
         cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     )
     async with stdio_client(params) as (read, write):
