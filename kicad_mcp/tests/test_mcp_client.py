@@ -33,6 +33,7 @@ async def main():
             for fp_tool in ("set_symbol_footprint", "assign_symbol_footprints",
                             "get_symbol_footprints", "search_footprints"):
                 assert fp_tool in names, fp_tool
+            assert "add_route" in names, "add_route missing"
 
             def parse(result):
                 text = result.content[0].text
@@ -110,6 +111,13 @@ async def main():
                 "x1": 100, "y1": 100, "x2": 110, "y2": 100, "net": "VCC",
             }))
             assert r.get("ok")
+            # Orthogonal polyline -> two 45° chamfered corners -> 5 segments.
+            r = parse(await session.call_tool("add_route", {
+                "points": [[100, 96], [100, 90], [110, 90], [110, 96]],
+                "net": "OUT", "chamfer": 0.5,
+            }))
+            print("ROUTE 45:", r.get("count"), "segments")
+            assert r.get("ok") and r.get("count") == 5, r
             r = parse(await session.call_tool("add_via", {
                 "x": 110, "y": 100, "net": "VCC",
             }))
@@ -132,7 +140,8 @@ async def main():
             assert r.get("footprints") == 1 and "VCC" in r.get("nets", [])
 
             r = parse(await session.call_tool("get_board_items", {}))
-            assert len(r.get("tracks", [])) == 1 and len(r.get("vias", [])) == 1
+            assert len(r.get("tracks", [])) == 6 and len(r.get("vias", [])) == 1, r
+            print("PCB TRACKS:", len(r.get("tracks", [])), "(1 straight + 5 from add_route)")
     print("MCP CLIENT TEST PASSED")
 
 

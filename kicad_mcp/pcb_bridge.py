@@ -180,11 +180,21 @@ class BoardBridge(SchematicBridge):
                 k.load_all_libraries(LibraryType.LT_FOOTPRINT)
             except Exception:
                 pass
+            ready = False
             try:
                 k.wait_for_libraries(LibraryType.LT_FOOTPRINT, timeout_s=60.0)
+                ready = True
             except Exception:
-                if not k.get_library_items(LibraryType.LT_FOOTPRINT, ()):
-                    raise
+                pass
+            if not ready:
+                # A busy IPC server can drop the connection mid-handshake; do
+                # not turn a transient probing failure into a hard error.  The
+                # placement RPC will report a missing library clearly if the
+                # libraries really are unavailable.
+                try:
+                    ready = bool(k.get_library_items(LibraryType.LT_FOOTPRINT, ()))
+                except Exception:
+                    ready = False
         self._loaded_fp_libs = True
 
     def list_footprints(self, nickname: str = "", limit: int = 50) -> List[str]:
@@ -346,6 +356,88 @@ class BoardBridge(SchematicBridge):
         if net:
             t.net = Net(name=net)
         return _id(self._brd().create_items(t)[0])
+
+    def add_route(
+        self,
+        points: Sequence[Sequence[float]],
+        layer: Any = "F.Cu",
+        width: float = 0.25,
+        net: str = "",
+        chamfer: Optional[float] = None,
+    ) -> List[str]:
+        """Draw a connected polyline, replacing every orthogonal 90° turn with 45°.
+
+        Args:
+            points: ordered (x, y) waypoints in mm.  Consecutive orthogonal
+                segments form a corner; sharp vertices are chamfered.
+            layer: copper layer, default 'F.Cu'.
+            width: track width in mm.
+            net: optional net name.
+            chamfer: cutback length in mm at each corner (default 0.5, capped
+                at half of each adjacent segment so short stubs stay valid).
+
+        Returns the KIIDs of all created straight/45° track segments.  Prefer
+        this over chaining ``add_track`` calls, which leave 90° corners.
+        """
+        pts = [(float(p[0]), float(p[1])) for p in points]
+        if len(pts) < 2:
+            raise ValueError("add_route needs at least two points")
+        clean = [pts[0]]
+        for p in pts[1:]:
+            if p != clean[-1]:
+                clean.append(p)
+        pts = clean
+        if len(pts) < 2:
+            raise ValueError("add_route needs at least two distinct points")
+
+        n = len(pts)
+        desired = 0.5 if chamfer is None else max(0.0, float(chamfer))
+        seg_len = [
+            ((pts[i + 1][0] - pts[i][0]) ** 2 + (pts[i + 1][1] - pts[i][1]) ** 2) ** 0.5
+            for i in range(n - 1)
+        ]
+
+        # How much each orthogonal corner consumes from its two adjacent segments.
+        cuts = [0.0] * n
+        for i in range(1, n - 1):
+            a, p, b = pts[i - 1], pts[i], pts[i + 1]
+            l1, l2 = seg_len[i - 1], seg_len[i]
+            if l1 < 1e-9 or l2 < 1e-9:
+                continue
+            u1 = ((p[0] - a[0]) / l1, (p[1] - a[1]) / l1)
+            u2 = ((b[0] - p[0]) / l2, (b[1] - p[1]) / l2)
+            axis1 = abs(u1[0]) < 1e-9 or abs(u1[1]) < 1e-9
+            axis2 = abs(u2[0]) < 1e-9 or abs(u2[1]) < 1e-9
+            perpendicular = abs(u1[0] * u2[0] + u1[1] * u2[1]) < 1e-9
+            if axis1 and axis2 and perpendicular:
+                cuts[i] = min(desired, l1 / 2.0, l2 / 2.0)
+
+        # A segment between two corners must not be consumed twice.
+        for i in range(1, n - 2):
+            if cuts[i] and cuts[i + 1] and cuts[i] + cuts[i + 1] > seg_len[i]:
+                allowed = max(0.0, seg_len[i] - cuts[i + 1])
+                cuts[i] = min(cuts[i], allowed)
+
+        out = [pts[0]]
+        for i in range(1, n - 1):
+            if cuts[i]:
+                a, p, b = pts[i - 1], pts[i], pts[i + 1]
+                l1, l2 = seg_len[i - 1], seg_len[i]
+                u1 = ((p[0] - a[0]) / l1, (p[1] - a[1]) / l1)
+                u2 = ((b[0] - p[0]) / l2, (b[1] - p[1]) / l2)
+                c = cuts[i]
+                out.append((p[0] - u1[0] * c, p[1] - u1[1] * c))
+                out.append((p[0] + u2[0] * c, p[1] + u2[1] * c))
+            else:
+                out.append(pts[i])
+        out.append(pts[-1])
+
+        ids: List[str] = []
+        for s, e in zip(out, out[1:]):
+            if s == e:
+                continue
+            ids.append(self.add_track(s[0], s[1], e[0], e[1], layer, width, net))
+        return ids
 
     def add_via(
         self,

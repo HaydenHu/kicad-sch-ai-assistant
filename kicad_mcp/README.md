@@ -105,7 +105,7 @@ get_symbol_footprints()          # -> {"R1": "Resistor_SMD:R_0603_1608Metric", .
 
 ## PCB 绘制（通过 IPC API）
 
-所有 PCB 工具同样走 KiCad IPC，不写 S-expression。板管理：`create_pcb`、`open_pcb`、`save_pcb`、`get_pcb_info`、`clear_pcb`。绘制：`place_footprint`、`set_footprint_position`、`set_footprint_rotation`、`set_footprint_value`、`assign_pad_net`、`add_track`、`add_via`、`add_board_shape`、`add_board_text`；查询：`get_footprints`、`get_board_items`、`get_netlist_pcb`、`search_footprints`。
+所有 PCB 工具同样走 KiCad IPC，不写 S-expression。板管理：`create_pcb`、`open_pcb`、`save_pcb`、`get_pcb_info`、`clear_pcb`。绘制：`place_footprint`、`set_footprint_position`、`set_footprint_rotation`、`set_footprint_value`、`assign_pad_net`、`add_track`、`add_route`、`add_via`、`add_board_shape`、`add_board_text`；查询：`get_footprints`、`get_board_items`、`get_netlist_pcb`、`search_footprints`。
 
 ```python
 create_pcb("D:/projects/demo.kicad_pcb")
@@ -118,7 +118,14 @@ add_board_text("HELLO", 105, 92, layer="F.SilkS")
 save_pcb()
 ```
 
-完整示例：`python -m kicad_mcp.examples.pcb_rc_filter D:/projects/rc.kicad_pcb --headless`，生成板经 `kicad-cli pcb drc` 验证为 **0 违规、0 未连接焊盘**。
+**走线转角规则**：不要用多条 `add_track` 首尾相接画折线（会留下 90° 硬转角）。改用 `add_route(points, layer, width, net, chamfer=0.5)`，传入有序折线路径点，它会在每个正交 90° 拐点自动插入倒角、转成 45° 转角；倒角长度默认 0.5 mm，且不会超过相邻线段长度的一半。已是 45° 的段落原样保留。
+
+```python
+# 3 点折线 -> 两个 45° 转角，共 5 段走线
+add_route([[100,96],[100,90],[110,90],[110,96]], net="OUT", chamfer=0.5)
+```
+
+完整示例：`python -m kicad_mcp.examples.pcb_rc_filter D:/projects/rc.kicad_pcb --headless`，生成板经 `kicad-cli pcb drc` 验证为 **0 违规、0 未连接焊盘**，全部走线段落落在 45° 网格、所有转角均为 45°。
 
 **GUI 实时模式注意**：PCB 的 GUI 模式连接的是**已打开 pcbnew 窗口**的 IPC，不是 eeschema——只开着原理图编辑器时 PCB 工具会提示先在 pcbnew 打开目标板。典型用法是先用 headless 创建/打开板文件，然后在 pcbnew 打开它，再用 `--mode gui` 调用工具实时看到封装/走线逐条出现。
 

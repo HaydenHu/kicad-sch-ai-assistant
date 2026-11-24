@@ -545,6 +545,35 @@ def add_track(
 
 
 @mcp.tool()
+def add_route(
+    points: list,
+    layer: str = "F.Cu",
+    width: float = 0.25,
+    net: str = "",
+    chamfer: float = 0.5,
+) -> str:
+    """Draw a connected route with 45° corners instead of sharp 90° turns.
+
+    Args:
+        points: ordered [[x, y], ...] waypoints in mm. Every orthogonal corner
+            is automatically chamfered into a 45° turn.
+        layer: copper layer, default 'F.Cu'.
+        width: track width in mm.
+        net: optional net name.
+        chamfer: corner cutback in mm (default 0.5, capped at half the shorter
+            adjacent segment).
+
+    Prefer this over chaining add_track calls, which leave 90° corners.
+    Returns the number and IDs of the created segments.
+    """
+    try:
+        ids = _get_pcb_bridge().add_route(points, layer, width, net, chamfer)
+        return _ok({"ok": True, "count": len(ids), "ids": ids})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
 def add_via(
     x: float,
     y: float,

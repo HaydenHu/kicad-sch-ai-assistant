@@ -35,18 +35,17 @@ def build(output_path: str, mode: str = "headless") -> dict:
     b.place_footprint("Capacitor_SMD:C_0603_1608Metric", 125.0, 100.0,
                       ref="C1", value="100n")
 
-    # Two nets, one track each; keep away from the opposite pads.
+    # Two nets, one route each; keep away from the opposite pads.
     b.assign_pad_net("R1", "1", "VCC")
     b.assign_pad_net("C1", "1", "VCC")
     b.assign_pad_net("R1", "2", "OUT")
     b.assign_pad_net("C1", "2", "OUT")
     # VCC runs above both parts, OUT runs below -- no crossing, no pad shorts.
-    b.add_track(114.175, 100.0, 114.175, 96.0, net="VCC", width=0.25)
-    b.add_track(114.175, 96.0, 124.175, 96.0, net="VCC", width=0.25)
-    b.add_track(124.175, 96.0, 124.175, 100.0, net="VCC", width=0.25)
-    b.add_track(115.825, 100.0, 115.825, 104.0, net="OUT", width=0.25)
-    b.add_track(115.825, 104.0, 125.825, 104.0, net="OUT", width=0.25)
-    b.add_track(125.825, 104.0, 125.825, 100.0, net="OUT", width=0.25)
+    # add_route chamfers every orthogonal corner into a 45° turn.
+    b.add_route([(114.175, 100.0), (114.175, 96.0),
+                 (124.175, 96.0), (124.175, 100.0)], net="VCC", width=0.25)
+    b.add_route([(115.825, 100.0), (115.825, 104.0),
+                 (125.825, 104.0), (125.825, 100.0)], net="OUT", width=0.25)
 
     # Silkscreen label, clear of pads and tracks.
     b.add_board_text("RC FILTER", 120.0, 95.0, layer="F.SilkS", size=1.2)
