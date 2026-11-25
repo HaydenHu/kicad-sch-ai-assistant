@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 40 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 42 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -19,7 +19,7 @@ kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
   bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
   pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
-  server.py       FastMCP 工具定义（stdio / streamable-http，40 工具）
+  server.py       FastMCP 工具定义（stdio / streamable-http，42 工具）
   _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
@@ -63,17 +63,34 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 }
 ```
 
-## 工具列表（18 个）
+## 工具列表（42 个）
 
 诊断/库：`kicad_status`、`list_symbol_libraries`、`search_symbols`、`get_symbol_pins`
 
 文档：`create_schematic`、`open_schematic`、`save_schematic`、`close_schematic`
 
-绘制：`place_symbol`、`set_symbol_value`、`get_symbols`、`add_wire`、`add_junction`、`add_label`、`add_text`、`add_no_connect`
+绘制：`place_symbol`、`set_symbol_value`、`set_symbol_field`、`get_symbols`、`add_wire`、`add_junction`、`add_label`、`add_text`、`add_no_connect`
 
 封装分配：`set_symbol_footprint`、`assign_symbol_footprints`、`get_symbol_footprints`；封装查找：`list_footprint_libraries`、`search_footprints`
 
 校验：`get_netlist`、`get_schematic_sexp`
+
+## 调整符号字段位置/角度（set_symbol_field）
+
+修复编号/数值文字重叠、压在符号或导线上，只改文字元数据，不动电气连接，GUI 模式实时可见：
+
+```python
+# 把 C1 的数值移到 (118.11, 86.36) 并固定不自动排布
+set_symbol_field("C1", "value", x=118.11, y=86.36, auto_place=False)
+
+# 符号旋转 90° 时，字段 angle=90 才会水平显示（KiCad 角度相对符号）
+set_symbol_field("Q1", "ref", x=91.44, y=61.0, angle=90, auto_place=False)
+set_symbol_field("Q1", "val", x=91.44, y=63.5, angle=90, auto_place=False)
+
+# field 支持 reference/ref、value/val、footprint/fp；x/y/angle/auto_place 可省略
+```
+
+改完调用 `save_schematic()` 持久化。网络标签（VOUT/VBAT）必须贴在导线上，移动时只能沿同一条导线平移。
 
 ## 封装分配（通过 IPC API）
 
@@ -168,7 +185,7 @@ kicad-cli sch erc <生成的 .kicad_sch>
 python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
 kicad-cli pcb drc <生成的 .kicad_pcb>
 
-# 3. MCP 协议端到端（40 工具：原理图 + PCB）
+# 3. MCP 协议端到端（42 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 

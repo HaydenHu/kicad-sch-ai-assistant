@@ -517,6 +517,76 @@ class SchematicBridge:
                 return True
         return False
 
+    def set_symbol_field(
+        self,
+        reference: str,
+        field: str,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        angle: Optional[float] = None,
+        auto_place: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Adjust a placed symbol's text field position / angle / auto-place.
+
+        Args:
+            reference: symbol reference designator, e.g. 'R1'.
+            field: which field to change — 'reference'/'ref', 'value'/'val',
+                   or 'footprint'/'fp' (case-insensitive).
+            x, y: new field position in mm. Either may be omitted to keep the
+                  current coordinate.
+            angle: text angle in degrees. KiCad stores a field angle relative
+                   to its symbol: for a symbol rotated 90 deg, set angle=90 to
+                   make the field read horizontally. Omit to leave unchanged.
+            auto_place: False pins the field so KiCad stops auto-repositioning
+                        it; True re-enables auto-placement. None leaves it as is.
+
+        Returns a dict describing what changed. Only the symbol/field text
+        metadata is touched — electrical connectivity is never modified.
+        """
+        key = (field or "").strip().lower()
+        alias = {
+            "ref": "reference", "reference": "reference",
+            "val": "value", "value": "value",
+            "fp": "footprint", "footprint": "footprint",
+        }
+        if key not in alias:
+            raise ValueError(
+                f"Unknown field '{field}'. Use reference/ref, value/val or footprint/fp."
+            )
+        which = alias[key]
+        for sym in self._sch().get_symbols():
+            if sym.reference_field.text.value != reference:
+                continue
+            f = {
+                "reference": sym.reference_field,
+                "value": sym.value_field,
+                "footprint": sym.footprint_field,
+            }[which]
+            if x is not None or y is not None:
+                cur = f.text.position
+                nx = float(x) if x is not None else cur.x / 1_000_000
+                ny = float(y) if y is not None else cur.y / 1_000_000
+                f.text.position = _vec(nx, ny)
+            if angle is not None:
+                f.text.attributes.angle = float(angle)
+            if auto_place is not None:
+                f.allow_auto_place = bool(auto_place)
+            try:
+                self._sch().update_items(sym)
+            except (AttributeError, ValueError, NotImplementedError):
+                # 10.99 UpdateItemsResponse may not unpack; the update still applies.
+                pass
+            return {
+                "ok": True,
+                "reference": reference,
+                "field": which,
+                "x_mm": round(f.text.position.x / 1_000_000, 3),
+                "y_mm": round(f.text.position.y / 1_000_000, 3),
+                "angle": getattr(f.text.attributes, "angle", None),
+                "auto_place": getattr(f, "allow_auto_place", None),
+            }
+        return {"ok": False, "reference": reference, "error": "symbol not found"}
+
     def set_footprint(self, reference: str, footprint: str) -> bool:
         """Assign a footprint lib_id to an already-placed symbol by reference.
 

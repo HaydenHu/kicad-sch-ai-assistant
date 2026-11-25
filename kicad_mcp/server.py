@@ -264,6 +264,39 @@ def set_symbol_value(reference: str, value: str) -> str:
 
 
 @mcp.tool()
+def set_symbol_field(
+    reference: str,
+    field: str,
+    x: float = None,
+    y: float = None,
+    angle: float = None,
+    auto_place: bool = None,
+) -> str:
+    """Adjust a placed symbol's text field position, angle and/or auto-place.
+
+    Only the field's text metadata changes — electrical connections are untouched.
+    Changes appear live in the GUI. Call save_schematic() afterwards to persist.
+
+    Args:
+        reference: symbol designator, e.g. 'R1'.
+        field: 'reference'/'ref', 'value'/'val', or 'footprint'/'fp'.
+        x, y: new field position in mm (omit either to keep its current value).
+        angle: field text angle in degrees. KiCad stores it relative to the
+               symbol, so a symbol rotated 90 deg needs angle=90 for the text
+               to read horizontally. Omit to leave unchanged.
+        auto_place: False pins the field so KiCad stops auto-moving it;
+                    True re-enables auto-placement. Omit to leave unchanged.
+    """
+    try:
+        result = _get_bridge().set_symbol_field(
+            reference, field, x=x, y=y, angle=angle, auto_place=auto_place
+        )
+        return _ok(result)
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
 def set_symbol_footprint(reference: str, footprint: str) -> str:
     """Assign a footprint lib_id to a placed symbol by reference designator.
 
