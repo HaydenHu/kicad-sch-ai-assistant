@@ -146,6 +146,20 @@ def _candidate_cli_paths() -> List[str]:
     return out
 
 
+def _no_window_kwargs() -> dict:
+    """kwargs that keep console child processes from flashing a CMD window."""
+    kw: dict = {}
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        kw["creationflags"] = flags
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kw["startupinfo"] = si
+    return kw
+
+
 def _run(cli: str, args: List[str], timeout: float = 15.0) -> str:
     try:
         proc = subprocess.run(
@@ -156,6 +170,7 @@ def _run(cli: str, args: List[str], timeout: float = 15.0) -> str:
             errors="replace",
             timeout=timeout,
             check=False,
+            **_no_window_kwargs(),
         )
         return (proc.stdout or "") + (proc.stderr or "")
     except (OSError, subprocess.SubprocessError):

@@ -344,6 +344,7 @@ class SchAiAssistantDialog(wx.Dialog):
         self._mcp_detecting = False
         self._mcp_running = False          # explicit state, independent of proc.poll()
         self._mcp_gauge_timer = None
+        self._mcp_spin = 0
         self._mcp_gen = 0                  # request generation, guards stale workers
         self._load_default_model()
         # Initialize current API key early
@@ -397,10 +398,9 @@ class SchAiAssistantDialog(wx.Dialog):
         top_bar.Add(self.mcp_btn, 0, wx.RIGHT, 6)
         self.mcp_status = wx.StaticText(panel, label=T("mcp_stopped"))
         top_bar.Add(self.mcp_status, 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
-        # indeterminate progress gauge (pulse while starting, hidden otherwise)
-        self.mcp_gauge = wx.Gauge(panel, range=100, size=(90, 12), style=wx.GA_HORIZONTAL)
-        self.mcp_gauge.Hide()
-        top_bar.Add(self.mcp_gauge, 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
+        # Progress feedback is a spinning animation on the button label itself
+        # (see _mcp_gauge_*): the top bar is already full, a separate gauge
+        # would overlap other controls.
         self.mcp_copy_btn = wx.Button(panel, label=T("mcp_copy_cfg"), size=(110,28))
         self.mcp_copy_btn.Bind(wx.EVT_BUTTON, self._on_mcp_copy_cfg)
         self.mcp_copy_btn.Hide()
@@ -1257,24 +1257,24 @@ class SchAiAssistantDialog(wx.Dialog):
         return flags
 
     def _mcp_gauge_start(self):
+        """Spin the button label (⠋⠙⠹…) so progress needs no extra layout space."""
         if self._mcp_gauge_timer is not None:
             return
-        self.mcp_gauge.Show()
+        self._mcp_spin = 0
         self._mcp_gauge_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self._on_mcp_gauge_tick, self._mcp_gauge_timer)
         self._mcp_gauge_timer.Start(120)
-        self.Layout()
 
     def _mcp_gauge_stop(self):
         if self._mcp_gauge_timer is not None:
             self._mcp_gauge_timer.Stop()
             self._mcp_gauge_timer = None
-        self.mcp_gauge.Hide()
-        self.Layout()
 
     def _on_mcp_gauge_tick(self, event):
         try:
-            self.mcp_gauge.Pulse()
+            frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+            self._mcp_spin = (self._mcp_spin + 1) % len(frames)
+            self.mcp_btn.SetLabel(frames[self._mcp_spin] + " " + T("mcp_starting"))
         except Exception:
             pass
 
