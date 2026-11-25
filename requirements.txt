@@ -1,3 +1,6 @@
 kicad-python>=0.7.0
-wxPython~=4.2
 requests>=2.28
+# wxPython is intentionally NOT listed: KiCad creates the plugin venv with
+# --system-site-packages and inherits a working wxPython from the base Python.
+# Installing wxPython into the venv produced incomplete installs (missing
+# wx/core.py -> "No module named wx.core") every time KiCad rebuilt the env.

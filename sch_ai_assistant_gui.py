@@ -342,6 +342,9 @@ class SchAiAssistantDialog(wx.Dialog):
         self._mcp_proc = None
         self._mcp_url = ""
         self._mcp_detecting = False
+        self._mcp_running = False          # explicit state, independent of proc.poll()
+        self._mcp_gauge_timer = None
+        self._mcp_gen = 0                  # request generation, guards stale workers
         self._load_default_model()
         # Initialize current API key early
         default_model = self._get_default_model()
@@ -394,6 +397,10 @@ class SchAiAssistantDialog(wx.Dialog):
         top_bar.Add(self.mcp_btn, 0, wx.RIGHT, 6)
         self.mcp_status = wx.StaticText(panel, label=T("mcp_stopped"))
         top_bar.Add(self.mcp_status, 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
+        # indeterminate progress gauge (pulse while starting, hidden otherwise)
+        self.mcp_gauge = wx.Gauge(panel, range=100, size=(90, 12), style=wx.GA_HORIZONTAL)
+        self.mcp_gauge.Hide()
+        top_bar.Add(self.mcp_gauge, 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
         self.mcp_copy_btn = wx.Button(panel, label=T("mcp_copy_cfg"), size=(110,28))
         self.mcp_copy_btn.Bind(wx.EVT_BUTTON, self._on_mcp_copy_cfg)
         self.mcp_copy_btn.Hide()
@@ -1231,22 +1238,75 @@ class SchAiAssistantDialog(wx.Dialog):
                 continue
         return ""
 
+    @staticmethod
+    def _mcp_as_pythonw(py):
+        """Prefer pythonw.exe next to python.exe: no console window at all."""
+        if not py:
+            return py
+        base, name = os.path.split(py)
+        if name.lower() in ("python.exe", "python3.exe"):
+            candidate = os.path.join(base, "pythonw.exe")
+            if os.path.isfile(candidate):
+                return candidate
+        return py
+
+    @staticmethod
+    def _mcp_no_window_flags():
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return flags
+
+    def _mcp_gauge_start(self):
+        if self._mcp_gauge_timer is not None:
+            return
+        self.mcp_gauge.Show()
+        self._mcp_gauge_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_mcp_gauge_tick, self._mcp_gauge_timer)
+        self._mcp_gauge_timer.Start(120)
+        self.Layout()
+
+    def _mcp_gauge_stop(self):
+        if self._mcp_gauge_timer is not None:
+            self._mcp_gauge_timer.Stop()
+            self._mcp_gauge_timer = None
+        self.mcp_gauge.Hide()
+        self.Layout()
+
+    def _on_mcp_gauge_tick(self, event):
+        try:
+            self.mcp_gauge.Pulse()
+        except Exception:
+            pass
+
     def _on_mcp_toggle(self, event):
-        if self._mcp_proc is not None and self._mcp_proc.poll() is None:
+        # Use the explicit running flag, NOT proc.poll(): a dead child with a
+        # stale "stop" label used to fall through to start again (port conflict).
+        if self._mcp_running or (self._mcp_proc is not None and self._mcp_proc.poll() is None):
             self._mcp_stop()
         else:
             self._mcp_start()
 
     def _mcp_start(self):
+        self._mcp_running = True
+        self._mcp_gen += 1
+        gen = self._mcp_gen
         self.mcp_btn.SetLabel(T("mcp_starting"))
         self.mcp_btn.Disable()
         self.mcp_status.SetLabel(T("mcp_starting"))
-        threading.Thread(target=self._mcp_start_worker, daemon=True).start()
+        self._mcp_gauge_start()
+        threading.Thread(target=self._mcp_start_worker, args=(gen,), daemon=True).start()
 
-    def _mcp_start_worker(self):
+    def _mcp_stage(self, text):
+        """Update status label from worker thread."""
+        wx.CallAfter(self.mcp_status.SetLabel, text)
+
+    def _mcp_start_worker(self, gen):
         """Runs off the GUI thread: version detect -> find python -> launch server."""
+        def stale():
+            return gen != self._mcp_gen or not self._mcp_running
         try:
             # 1. KiCad version gate (takes ~3.5 s, keep off GUI thread).
+            self._mcp_stage(T("mcp_stage_detect"))
             sys.path.insert(0, self.plugin_dir)
             from kicad_mcp import compat
             env = compat.detect()
@@ -1256,7 +1316,10 @@ class SchAiAssistantDialog(wx.Dialog):
                 return
 
             # 2. Python interpreter with mcp installed.
+            self._mcp_stage(T("mcp_stage_python"))
             py = self._mcp_find_python()
+            if stale():
+                return
             if not py:
                 wx.CallAfter(self._mcp_fail, T("mcp_no_python"))
                 return
@@ -1267,22 +1330,39 @@ class SchAiAssistantDialog(wx.Dialog):
             if mode not in ("gui", "headless"):
                 mode = "gui"
 
-            # 3. Launch streamable-http server in the background.
-            cmd = [py, "-m", "kicad_mcp.server", "--transport",
+            # 3. Launch streamable-http server as a windowless detached process.
+            self._mcp_stage(T("mcp_stage_launch"))
+            launcher = self._mcp_as_pythonw(py)
+            cmd = [launcher, "-m", "kicad_mcp.server", "--transport",
                    "streamable-http", "--port", str(port), "--mode", mode]
             _log("mcp launch: " + " ".join(cmd))
-            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.Popen(
                 cmd, cwd=self.plugin_dir,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=creation,
+                creationflags=self._mcp_no_window_flags(),
             )
+            self._mcp_proc = proc   # assign immediately so Stop can kill even before ready
+            if stale():
+                # Stop was pressed during launch: kill the just-spawned process.
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                return
 
             # 4. Wait for the HTTP endpoint to accept connections.
+            self._mcp_stage(T("mcp_stage_wait"))
             url = f"http://127.0.0.1:{port}/mcp"
             ready = False
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
+                if stale():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    return
                 if proc.poll() is not None:
                     break
                 try:
@@ -1292,6 +1372,12 @@ class SchAiAssistantDialog(wx.Dialog):
                     break
                 except OSError:
                     time.sleep(0.3)
+            if stale():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                return
             if not ready:
                 if proc.poll() is None:
                     proc.terminate()
@@ -1300,12 +1386,16 @@ class SchAiAssistantDialog(wx.Dialog):
 
             self._mcp_proc = proc
             self._mcp_url = url
-            wx.CallAfter(self._mcp_ready, url)
+            wx.CallAfter(self._mcp_ready, url, gen)
         except Exception as e:
             _log(f"mcp start error: {e}")
             wx.CallAfter(self._mcp_fail, T("mcp_start_fail", error=str(e)))
 
-    def _mcp_ready(self, url):
+    def _mcp_ready(self, url, gen=None):
+        if gen is not None and gen != self._mcp_gen:
+            return
+        self._mcp_running = True
+        self._mcp_gauge_stop()
         self.mcp_btn.SetLabel(T("mcp_stop"))
         self.mcp_btn.SetBackgroundColour(wx.Colour(200, 60, 60))
         self.mcp_btn.Enable()
@@ -1315,12 +1405,26 @@ class SchAiAssistantDialog(wx.Dialog):
         self._add_msg("system", T("mcp_hint") + "\n" + self._mcp_config_text())
 
     def _mcp_fail(self, message):
+        self._mcp_running = False
+        self._mcp_gauge_stop()
+        # Clean up a possibly half-started process so Stop stays reliable.
+        proc = self._mcp_proc
+        self._mcp_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         self.mcp_btn.SetLabel(T("mcp_start"))
+        self.mcp_btn.SetBackgroundColour(wx.Colour(52, 120, 246))
         self.mcp_btn.Enable()
         self.mcp_status.SetLabel(T("mcp_stopped"))
         wx.MessageBox(message, "MCP", wx.OK | wx.ICON_WARNING)
 
     def _mcp_stop(self):
+        self._mcp_running = False
+        self._mcp_gen += 1          # invalidate any in-flight start worker
+        self._mcp_gauge_stop()
         proc = self._mcp_proc
         self._mcp_proc = None
         if proc is not None and proc.poll() is None:
@@ -1335,6 +1439,7 @@ class SchAiAssistantDialog(wx.Dialog):
         self._mcp_url = ""
         self.mcp_btn.SetLabel(T("mcp_start"))
         self.mcp_btn.SetBackgroundColour(wx.Colour(52, 120, 246))
+        self.mcp_btn.Enable()
         self.mcp_status.SetLabel(T("mcp_stopped"))
         self.mcp_copy_btn.Hide()
         self.Layout()
