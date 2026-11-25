@@ -3,7 +3,7 @@ KiCad Sch AI Pin Assistant - GUI
 Layout: top bar | split left(chat+input+thumb) / right(pin table)
 """
 
-import base64, hashlib, io, json, os, sys
+import base64, hashlib, io, json, os, shutil, socket, subprocess, sys, threading, time
 from datetime import datetime
 
 import wx
@@ -338,6 +338,10 @@ class SchAiAssistantDialog(wx.Dialog):
         self.api_key = self._load_api_key()
         self._last_image_bytes = None
         self._image_seq = 0  # increments whenever a new image is loaded
+        # MCP server subprocess management
+        self._mcp_proc = None
+        self._mcp_url = ""
+        self._mcp_detecting = False
         self._load_default_model()
         # Initialize current API key early
         default_model = self._get_default_model()
@@ -381,7 +385,19 @@ class SchAiAssistantDialog(wx.Dialog):
         top_bar.Add(self.fp_save_btn, 0, wx.RIGHT, 6)
         self.export_btn = wx.Button(panel, label=T("export_json"), size=(100,28))
         self.export_btn.Bind(wx.EVT_BUTTON, self._on_export_json)
-        top_bar.Add(self.export_btn, 0)
+        top_bar.Add(self.export_btn, 0, wx.RIGHT, 6)
+        # MCP server control
+        self.mcp_btn = wx.Button(panel, label=T("mcp_start"), size=(120,28))
+        self.mcp_btn.SetBackgroundColour(wx.Colour(52, 120, 246))  # blue
+        self.mcp_btn.SetForegroundColour(wx.Colour(255, 255, 255))
+        self.mcp_btn.Bind(wx.EVT_BUTTON, self._on_mcp_toggle)
+        top_bar.Add(self.mcp_btn, 0, wx.RIGHT, 6)
+        self.mcp_status = wx.StaticText(panel, label=T("mcp_stopped"))
+        top_bar.Add(self.mcp_status, 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
+        self.mcp_copy_btn = wx.Button(panel, label=T("mcp_copy_cfg"), size=(110,28))
+        self.mcp_copy_btn.Bind(wx.EVT_BUTTON, self._on_mcp_copy_cfg)
+        self.mcp_copy_btn.Hide()
+        top_bar.Add(self.mcp_copy_btn, 0)
         top_bar.AddStretchSpacer(1)
         main_sizer.Add(top_bar, 0, wx.EXPAND|wx.ALL, 4)
 
@@ -474,6 +490,7 @@ class SchAiAssistantDialog(wx.Dialog):
         accel = wx.AcceleratorTable([(wx.ACCEL_CTRL, ord("V"), wx.ID_PASTE)])
         self.SetAcceleratorTable(accel)
         self.Bind(wx.EVT_MENU, lambda e: self._on_paste(None), id=wx.ID_PASTE)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
 
         # Drag-and-drop support
         class DropTarget(wx.FileDropTarget):
@@ -487,9 +504,9 @@ class SchAiAssistantDialog(wx.Dialog):
         """Create the settings dialog with API, Symbol and Footprint settings."""
         self.settings_dlg = wx.Dialog(self, title=T("settings_title"),
             style=wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER)
-        self.settings_dlg.SetSize((440, 920))
+        self.settings_dlg.SetSize((460, 1120))
         pan = wx.ScrolledWindow(self.settings_dlg)
-        pan.SetScrollbars(1, 1, 440, 920)
+        pan.SetScrollbars(1, 1, 460, 1120)
         sz = wx.BoxSizer(wx.VERTICAL)
 
         # ── API Settings Section ──
@@ -590,6 +607,25 @@ class SchAiAssistantDialog(wx.Dialog):
         _fp_spin("silk_width", "fp_silk_ctrl", 0.12, 0.01, 1.0, 0.01, 2)
         sz.Add(f_sz, 0, wx.EXPAND|wx.ALL, 8)
 
+        # ── MCP Settings Section ──
+        mb = wx.StaticBox(pan, label=T("mcp_settings"))
+        m_sz = wx.StaticBoxSizer(mb, wx.VERTICAL)
+        mcfg = self._mcp_settings()
+        m_sz.Add(wx.StaticText(mb, label=T("mcp_python_label")+":"), 0, wx.TOP|wx.LEFT, 6)
+        self.mcp_python_ctrl = wx.TextCtrl(mb, value=mcfg.get("mcp_python", ""))
+        self.mcp_python_ctrl.SetToolTip(T("mcp_python_hint"))
+        m_sz.Add(self.mcp_python_ctrl, 0, wx.EXPAND|wx.ALL, 4)
+        mrow = wx.BoxSizer(wx.HORIZONTAL)
+        mrow.Add(wx.StaticText(mb, label=T("mcp_port_label")+":"), 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
+        self.mcp_port_ctrl = wx.SpinCtrl(mb, value=str(mcfg.get("mcp_port", 18765)), min=1024, max=65535)
+        mrow.Add(self.mcp_port_ctrl, 1, wx.EXPAND)
+        m_sz.Add(mrow, 0, wx.EXPAND|wx.LEFT|wx.RIGHT|wx.BOTTOM, 4)
+        m_sz.Add(wx.StaticText(mb, label=T("mcp_mode_label")+":"), 0, wx.TOP|wx.LEFT, 6)
+        self.mcp_mode_choice = wx.Choice(mb, choices=[T("mcp_mode_gui"), T("mcp_mode_headless")])
+        self.mcp_mode_choice.SetSelection(0 if mcfg.get("mcp_mode", "gui") == "gui" else 1)
+        m_sz.Add(self.mcp_mode_choice, 0, wx.EXPAND|wx.ALL, 4)
+        sz.Add(m_sz, 0, wx.EXPAND|wx.ALL, 8)
+
         # ── Dialog Buttons ──
         bb = wx.StdDialogButtonSizer()
         ok_btn = wx.Button(pan, wx.ID_OK, T("ok"))
@@ -597,7 +633,7 @@ class SchAiAssistantDialog(wx.Dialog):
         bb.AddButton(ok_btn)
         bb.AddButton(cancel_btn)
         bb.Realize()
-        ok_btn.Bind(wx.EVT_BUTTON, lambda e: self.settings_dlg.EndModal(0))
+        ok_btn.Bind(wx.EVT_BUTTON, lambda e: (self._save_mcp_settings(), self.settings_dlg.EndModal(0)))
         cancel_btn.Bind(wx.EVT_BUTTON, lambda e: self.settings_dlg.EndModal(0))
         sz.Add(bb, 0, wx.EXPAND|wx.ALL, 8)
 
@@ -1119,6 +1155,207 @@ class SchAiAssistantDialog(wx.Dialog):
             if dlg.ShowModal() == wx.ID_OK:
                 with open(dlg.GetPath(), "w", encoding="utf-8") as f: json.dump(data, f, indent=2)
                 self._add_msg("system", T("exported", path=dlg.GetPath()))
+
+    def _save_mcp_settings(self):
+        """Persist MCP settings from the settings dialog."""
+        try:
+            path = os.path.join(self.plugin_dir, "settings.json")
+            settings = {}
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    settings = json.load(f)
+            settings["mcp_python"] = self.mcp_python_ctrl.GetValue().strip()
+            settings["mcp_port"] = self.mcp_port_ctrl.GetValue()
+            settings["mcp_mode"] = "gui" if self.mcp_mode_choice.GetSelection() == 0 else "headless"
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            _log(f"mcp settings save failed: {e}")
+
+    def _on_close(self, event):
+        try:
+            self._mcp_stop()
+        except Exception:
+            pass
+        event.Skip()
+
+    # ------------------------------------------------------------------ MCP server
+    def _mcp_settings(self):
+        """Read MCP settings (python path, port, mode) from settings.json."""
+        out = {"mcp_python": "", "mcp_port": 18765, "mcp_mode": "gui"}
+        try:
+            path = os.path.join(self.plugin_dir, "settings.json")
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for k in out:
+                    if k in data:
+                        out[k] = data[k]
+        except Exception as e:
+            _log(f"mcp settings read failed: {e}")
+        return out
+
+    def _mcp_find_python(self):
+        """Find a python.exe that can import mcp (GUI runs in KiCad's embedded Python)."""
+        cfg = self._mcp_settings().get("mcp_python", "").strip()
+        candidates = [cfg] if cfg else []
+        here = os.path.dirname(os.path.abspath(sys.executable))
+        candidates += [
+            sys.executable,
+            shutil.which("python") or "",
+            shutil.which("python3") or "",
+        ]
+        # WorkBuddy managed python (where mcp is installed on this machine).
+        user_dir = os.path.expanduser("~")
+        base = os.path.join(user_dir, ".workbuddy", "binaries", "python", "versions")
+        if os.path.isdir(base):
+            for ver in sorted(os.listdir(base), reverse=True):
+                candidates.append(os.path.join(base, ver, "python.exe"))
+        # Python from PATH via py launcher is unreliable; skip it.
+        seen = set()
+        for cand in candidates:
+            if not cand or cand in seen or not os.path.isfile(cand):
+                continue
+            seen.add(cand)
+            try:
+                r = subprocess.run(
+                    [cand, "-c", "import mcp"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if r.returncode == 0:
+                    _log(f"mcp python found: {cand}")
+                    return cand
+            except Exception:
+                continue
+        return ""
+
+    def _on_mcp_toggle(self, event):
+        if self._mcp_proc is not None and self._mcp_proc.poll() is None:
+            self._mcp_stop()
+        else:
+            self._mcp_start()
+
+    def _mcp_start(self):
+        self.mcp_btn.SetLabel(T("mcp_starting"))
+        self.mcp_btn.Disable()
+        self.mcp_status.SetLabel(T("mcp_starting"))
+        threading.Thread(target=self._mcp_start_worker, daemon=True).start()
+
+    def _mcp_start_worker(self):
+        """Runs off the GUI thread: version detect -> find python -> launch server."""
+        try:
+            # 1. KiCad version gate (takes ~3.5 s, keep off GUI thread).
+            sys.path.insert(0, self.plugin_dir)
+            from kicad_mcp import compat
+            env = compat.detect()
+            info = env.summary()
+            if not info.get("mcp_enabled"):
+                wx.CallAfter(self._mcp_fail, T("mcp_disabled", reason=info.get("disabled_reason", "")))
+                return
+
+            # 2. Python interpreter with mcp installed.
+            py = self._mcp_find_python()
+            if not py:
+                wx.CallAfter(self._mcp_fail, T("mcp_no_python"))
+                return
+
+            cfg = self._mcp_settings()
+            port = int(cfg.get("mcp_port", 18765))
+            mode = cfg.get("mcp_mode", "gui")
+            if mode not in ("gui", "headless"):
+                mode = "gui"
+
+            # 3. Launch streamable-http server in the background.
+            cmd = [py, "-m", "kicad_mcp.server", "--transport",
+                   "streamable-http", "--port", str(port), "--mode", mode]
+            _log("mcp launch: " + " ".join(cmd))
+            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                cmd, cwd=self.plugin_dir,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=creation,
+            )
+
+            # 4. Wait for the HTTP endpoint to accept connections.
+            url = f"http://127.0.0.1:{port}/mcp"
+            ready = False
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                    s.close()
+                    ready = True
+                    break
+                except OSError:
+                    time.sleep(0.3)
+            if not ready:
+                if proc.poll() is None:
+                    proc.terminate()
+                wx.CallAfter(self._mcp_fail, T("mcp_start_fail", error=f"port {port} not responding"))
+                return
+
+            self._mcp_proc = proc
+            self._mcp_url = url
+            wx.CallAfter(self._mcp_ready, url)
+        except Exception as e:
+            _log(f"mcp start error: {e}")
+            wx.CallAfter(self._mcp_fail, T("mcp_start_fail", error=str(e)))
+
+    def _mcp_ready(self, url):
+        self.mcp_btn.SetLabel(T("mcp_stop"))
+        self.mcp_btn.SetBackgroundColour(wx.Colour(200, 60, 60))
+        self.mcp_btn.Enable()
+        self.mcp_status.SetLabel(T("mcp_running", url=url))
+        self.mcp_copy_btn.Show()
+        self.Layout()
+        self._add_msg("system", T("mcp_hint") + "\n" + self._mcp_config_text())
+
+    def _mcp_fail(self, message):
+        self.mcp_btn.SetLabel(T("mcp_start"))
+        self.mcp_btn.Enable()
+        self.mcp_status.SetLabel(T("mcp_stopped"))
+        wx.MessageBox(message, "MCP", wx.OK | wx.ICON_WARNING)
+
+    def _mcp_stop(self):
+        proc = self._mcp_proc
+        self._mcp_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except Exception as e:
+                _log(f"mcp stop error: {e}")
+        self._mcp_url = ""
+        self.mcp_btn.SetLabel(T("mcp_start"))
+        self.mcp_btn.SetBackgroundColour(wx.Colour(52, 120, 246))
+        self.mcp_status.SetLabel(T("mcp_stopped"))
+        self.mcp_copy_btn.Hide()
+        self.Layout()
+
+    def _mcp_config_text(self):
+        if not self._mcp_url:
+            return ""
+        cfg = {"mcpServers": {"kicad": {"url": self._mcp_url}}}
+        return json.dumps(cfg, indent=2, ensure_ascii=False)
+
+    def _on_mcp_copy_cfg(self, event):
+        text = self._mcp_config_text()
+        if not text:
+            return
+        if wx.TheClipboard.Open():
+            try:
+                wx.TheClipboard.SetData(wx.TextDataObject(text))
+                wx.TheClipboard.Flush()
+                self._add_msg("system", T("mcp_copied_cfg"))
+            finally:
+                wx.TheClipboard.Close()
 
     def _get_default_model(self):
         """Get the default model from settings."""
