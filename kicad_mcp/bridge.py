@@ -107,6 +107,87 @@ class SchematicBridge:
         self._loaded_libs = False
         self._loaded_fp_libs = False
         self._owns_doc = False
+        # Undo/redo: each entry is a full-sheet snapshot (list of packed item
+        # protos as bytes). KiCad's 10.99 IPC has no native Undo command, but it
+        # can delete and re-create every item, so a snapshot stack gives us
+        # reliable undo/redo for every mutating tool (including auto-fix).
+        self._undo_stack: List[List[bytes]] = []
+        self._redo_stack: List[List[bytes]] = []
+        self._undo_depth = 60
+        self._undo_enabled = True
+
+    # ---------------------------------------------------------------- undo/redo
+    def _snapshot(self) -> List[bytes]:
+        """Serialize every item on the active sheet into packed proto bytes."""
+        from kipy.util.proto import pack_any
+        result: List[bytes] = []
+        for it in self._sch().get_items():
+            try:
+                result.append(pack_any(it.proto).SerializeToString())
+            except Exception:
+                continue
+        return result
+
+    def _restore(self, snapshot: List[bytes]) -> int:
+        """Replace the active sheet's contents with a saved snapshot."""
+        from google.protobuf.any_pb2 import Any as AnyMsg
+        from kipy.util.proto import unpack_any
+        from kipy.schematic_types import unwrap
+        sch = self._sch()
+        current = list(sch.get_items())
+        if current:
+            sch.remove_items(current)
+        if not snapshot:
+            return len(current)
+        wrappers = []
+        for raw in snapshot:
+            try:
+                any_msg = AnyMsg()
+                any_msg.ParseFromString(raw)
+                wrappers.append(unwrap(unpack_any(any_msg)))
+            except Exception:
+                continue
+        if wrappers:
+            sch.create_items(wrappers)
+        return len(wrappers)
+
+    def _push_undo(self) -> None:
+        """Call at the start of every mutating operation."""
+        if not self._undo_enabled or self._schematic is None:
+            return
+        try:
+            self._undo_stack.append(self._snapshot())
+            if len(self._undo_stack) > self._undo_depth:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
+        except Exception:
+            pass
+
+    def undo(self) -> Dict[str, Any]:
+        """Undo the last mutating operation."""
+        if not self._undo_stack:
+            return {"ok": False, "error": "Nothing to undo", "undo_depth": 0}
+        snap = self._undo_stack.pop()
+        current = self._snapshot()
+        self._redo_stack.append(current)
+        count = self._restore(snap)
+        return {"ok": True, "action": "undo", "items_restored": count,
+                "undo_depth": len(self._undo_stack), "redo_depth": len(self._redo_stack)}
+
+    def redo(self) -> Dict[str, Any]:
+        """Redo the last undone operation."""
+        if not self._redo_stack:
+            return {"ok": False, "error": "Nothing to redo", "redo_depth": 0}
+        snap = self._redo_stack.pop()
+        current = self._snapshot()
+        self._undo_stack.append(current)
+        count = self._restore(snap)
+        return {"ok": True, "action": "redo", "items_restored": count,
+                "undo_depth": len(self._undo_stack), "redo_depth": len(self._redo_stack)}
+
+    def undo_status(self) -> Dict[str, Any]:
+        return {"ok": True, "undo_depth": len(self._undo_stack),
+                "redo_depth": len(self._redo_stack)}
 
     # ------------------------------------------------------------------ lifecycle
     def _start_server(self, file_path: Optional[str] = None):
@@ -271,6 +352,8 @@ class SchematicBridge:
         self._owns_doc = False
 
     def close(self):
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self.close_document()
         if self._kicad is not None:
             try:
@@ -401,6 +484,7 @@ class SchematicBridge:
         be stacked on another power symbol at the same x (the PWR_FLAG-on-supply
         defect), so the first draw is already overlap-free.
         """
+        self._push_undo()
         self._ensure_libs()
         sch = self._sch()
         if avoid_overlap:
@@ -517,6 +601,7 @@ class SchematicBridge:
         example against an already-open sheet would otherwise append a second
         copy of every symbol and wire.
         """
+        self._push_undo()
         sch = self._sch()
         items = list(sch.get_items())
         if items:
@@ -551,6 +636,7 @@ class SchematicBridge:
         return pins
 
     def set_value(self, reference: str, value: str) -> bool:
+        self._push_undo()
         for sym in self._sch().get_symbols():
             if sym.reference_field.text.value == reference:
                 sym.value_field.text.value = value
@@ -598,6 +684,7 @@ class SchematicBridge:
                 f"Unknown field '{field}'. Use reference/ref, value/val or footprint/fp."
             )
         which = alias[key]
+        self._push_undo()
         for sym in self._sch().get_symbols():
             if sym.reference_field.text.value != reference:
                 continue
@@ -637,6 +724,7 @@ class SchematicBridge:
         Pass an empty string to clear the field.  Returns False if the
         reference does not exist on the current sheet.
         """
+        self._push_undo()
         for sym in self._sch().get_symbols():
             if sym.reference_field.text.value == reference:
                 sym.footprint_field.text.value = footprint
@@ -662,6 +750,7 @@ class SchematicBridge:
         return out
 
     def add_wire(self, x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> str:
+        self._push_undo()
         line = SchematicLine()
         line.start = _vec(x1, y1)
         line.end = _vec(x2, y2)
@@ -678,6 +767,7 @@ class SchematicBridge:
         meets there will silently drop it on save.  Split through-wires at the
         tap point so the junction sits on shared wire endpoints.
         """
+        self._push_undo()
         j = Junction()
         j.position = _vec(x, y)
         return str(self._sch().create_items(j)[0].id)
@@ -734,6 +824,7 @@ class SchematicBridge:
         labels.  ``SLSS_LEFT`` is the "left-right mirror" fix that guarantees a
         wire beneath the glyphs and no dangling stub.
         """
+        self._push_undo()
         dir_x = 0.0
         dir_y = 0.0
         if snap:
@@ -769,6 +860,7 @@ class SchematicBridge:
         ``spin_style`` (the only label orientation KiCad actually honours).
         """
         from kipy.proto.schematic.schematic_types_pb2 import SchematicLabelSpinStyle as Spin
+        self._push_undo()
 
         sch = self._sch()
         target = None
@@ -844,6 +936,7 @@ class SchematicBridge:
         With ``avoid_overlap=True``, automatically shift the text downward to
         the nearest clear grid position so the first draw is already clean.
         """
+        self._push_undo()
         if avoid_overlap:
             from . import overlap as ov
             box = ov.make_textbox(text, x, y, size_mm,
@@ -858,6 +951,7 @@ class SchematicBridge:
 
     def add_no_connect(self, x: float, y: float) -> str:
         from kipy.schematic_types import NoConnectMarker
+        self._push_undo()
 
         nc = NoConnectMarker()
         nc.position = _vec(x, y)
@@ -1058,6 +1152,15 @@ class SchematicBridge:
         to persist can never spin forever duplicating wires.  Geometry is
         re-read each pass because splitting changes wire indices.
         """
+        self._push_undo()
+        prev = self._undo_enabled
+        self._undo_enabled = False  # inner add_wire/add_junction must not re-push
+        try:
+            return self._auto_fix_junctions_impl(tol_mm)
+        finally:
+            self._undo_enabled = prev
+
+    def _auto_fix_junctions_impl(self, tol_mm: float) -> Dict[str, Any]:
         from . import junctions as jn
         sch = self._sch()
         added: List[dict] = []
@@ -1123,6 +1226,7 @@ class SchematicBridge:
         fields, use ``set_symbol_field`` explicitly.  Returns the number of
         moves and the remaining overlap count.
         """
+        self._push_undo()
         from . import overlap as ov
 
         sch = self._sch()

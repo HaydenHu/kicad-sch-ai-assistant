@@ -514,6 +514,38 @@ def sch_get_sexp() -> str:
         return _err(e)
 
 
+@mcp.tool()
+def sch_undo() -> str:
+    """Undo the last mutating schematic operation.
+
+    Every draw/edit tool (place_symbol, add_wire, add_label, set_field,
+    auto_fix_*, clear, ...) is one undo step. Uses KiCad's create/delete IPC,
+    so it works in both GUI and headless mode. Call repeatedly to step back.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().undo()})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_redo() -> str:
+    """Redo the last undone schematic operation (inverse of sch_undo)."""
+    try:
+        return _ok({"ok": True, **_get_bridge().redo()})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_undo_status() -> str:
+    """Report how many undo/redo steps are available."""
+    try:
+        return _ok(_get_bridge().undo_status())
+    except Exception as e:
+        return _err(e)
+
+
 # ------------------------------------------------------------------------ PCB
 @mcp.tool()
 def pcb_create(path: str) -> str:

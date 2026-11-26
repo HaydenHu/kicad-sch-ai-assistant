@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 48 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 51 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -19,7 +19,7 @@ kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
   bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
   pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
-  server.py       FastMCP 工具定义（stdio / streamable-http，48 工具）
+  server.py       FastMCP 工具定义（stdio / streamable-http，51 工具）
   _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
@@ -71,7 +71,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - **`pcb_`** = 电路板（pcbnew）：封装、走线、过孔、板框
 - **`kicad_status`** = 通用诊断（唯一不带前缀的工具）
 
-## 工具列表（48 个）
+## 工具列表（51 个）
 
 诊断/库：`kicad_status`、`sch_list_symbol_libraries`、`sch_search_symbols`、`sch_get_symbol_pins`
 
@@ -82,6 +82,8 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 封装分配：`sch_set_symbol_footprint`、`sch_assign_symbol_footprints`、`sch_get_symbol_footprints`；封装查找：`pcb_list_footprint_libraries`、`pcb_search_footprints`
 
 校验：`sch_get_netlist`、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_run_erc`
+
+撤销/重做：`sch_undo`、`sch_redo`、`sch_undo_status`（每个绘制/编辑工具算一步；基于 IPC 的 create/delete 快照，GUI 与 headless 都可用。GUI 重启会重置撤销栈）
 
 ## 收尾自检：节点 + ERC（画完必做，杜绝漏节点/ERC 报错）
 
@@ -259,7 +261,7 @@ kicad-cli sch erc <生成的 .kicad_sch>
 python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
 kicad-cli pcb drc <生成的 .kicad_pcb>
 
-# 3. MCP 协议端到端（48 工具：原理图 + PCB）
+# 3. MCP 协议端到端（51 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 
