@@ -435,6 +435,44 @@ def sch_check_overlaps(min_area: float = 0.05) -> str:
 
 
 @mcp.tool()
+def sch_check_junctions(tol_mm: float = 0.02) -> str:
+    """Detect T-connections that are missing a junction dot (no net split).
+
+    Call this right after drawing ALL wires: clean==true / missing_count==0
+    means every wire join has its dot and nothing is electrically floating.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().check_junctions(tol_mm)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_run_erc(save_first: bool = True) -> str:
+    """Run KiCad Electrical Rules Check on the current schematic (read-only).
+
+    Saves first, then runs kicad-cli sch erc on the saved file.  count==0 /
+    clean==true means the sheet passes ERC.  Use as the FINAL gate after drawing.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().run_erc(save_first)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_auto_fix_junctions(tol_mm: float = 0.02) -> str:
+    """Add all missing T-junction dots in one pass (split through-wires first).
+
+    Use as the final step after all wires are drawn; re-checks afterwards.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().auto_fix_junctions(tol_mm)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
 def sch_auto_fix_overlaps(step_mm: float = 2.54, max_iter: int = 12) -> str:
     """Auto-resolve text overlaps by nudging overlapping notes/labels down.
 

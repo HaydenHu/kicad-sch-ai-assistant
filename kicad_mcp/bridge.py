@@ -441,21 +441,27 @@ class SchematicBridge:
             lib_id, _vec(x_mm, y_mm), orientation=orient, reference=ref
         )
         # KiCad 10.99's API drops the library nickname on every symbol after
-        # the first of a given library (lib_id becomes ":R_2" etc.). Restore
-        # the full lib_id so ERC/lib lookups keep working.
+        # the first of a given library (lib_id becomes ":R_2" / "R_2" / "").
+        # ERC then reports "当前配置不包含符号库 ''" (lib_symbol_issues).
+        #
+        # ROOT CAUSE: the on-disk lib_id is ``sym.proto.lib_id`` and the
+        # definition cache is ``defn.proto.id``.  Writing only the ``defn.id``
+        # wrapper (old code) does NOT reach either — it silently no-ops, so
+        # bare names got saved and ERC failed.  Write the proto fields directly.
         dirty = False
         try:
             nick, _, name = lib_id.partition(":")
             if nick and name:
-                defn = sym.definition
-                cur = str(defn.id)
-                # 10.99 replaces the full LIB_ID with the instance's short
-                # name (e.g. ":R_2" or "R_2"). Always restore both fields from
-                # the requested lib_id, don't trust the returned name.
-                if cur != f"{nick}:{name}":
-                    defn.id.library = nick
-                    defn.id.name = name
-                    sym.definition = defn
+                p = sym.proto
+                if (p.lib_id.library_nickname != nick
+                        or p.lib_id.entry_name != name):
+                    p.lib_id.library_nickname = nick
+                    p.lib_id.entry_name = name
+                    dirty = True
+                dp = sym.definition.proto.id
+                if dp.library_nickname != nick or dp.entry_name != name:
+                    dp.library_nickname = nick
+                    dp.entry_name = name
                     dirty = True
         except Exception:
             pass
@@ -969,6 +975,146 @@ class SchematicBridge:
             "clean": len(all_overlaps) == 0,
         }
 
+    def _collect_wires(self):
+        """Return all electrical wire items (mm endpoints) + their IPC items."""
+        wires, items = [], []
+        for it in self._sch().get_items():
+            if type(it).__name__ != "SchematicLine":
+                continue
+            if int(it.type) != int(SchematicLineType.SLT_WIRE):
+                continue  # graphic lines carry no net
+            wires.append((_nm_to_mm(it.start.x), _nm_to_mm(it.start.y),
+                          _nm_to_mm(it.end.x), _nm_to_mm(it.end.y)))
+            items.append(it)
+        return wires, items
+
+    def _collect_pin_positions(self) -> List[Tuple[float, float]]:
+        """Absolute positions (mm) of every placed symbol pin.
+
+        The 10.99 API does not expose pins on a placed instance, so we combine
+        the library definition's pin offsets with the instance transform.
+        KiCad symbol coordinates are Y-up, so a library pin at y=+3.81 renders
+        3.81 mm *above* the origin (screen y-3.81).
+        """
+        points: List[Tuple[float, float]] = []
+        for sym in self._sch().get_symbols():
+            try:
+                ox, oy = _nm_to_mm(sym.position.x), _nm_to_mm(sym.position.y)
+                tf = sym.transform
+                orient = int(tf.orientation)
+                mx, my = bool(tf.mirror_x), bool(tf.mirror_y)
+                pins = list(sym.definition.pins)
+            except Exception:
+                continue
+            for p in pins:
+                try:
+                    lx, ly = _nm_to_mm(p.position.x), _nm_to_mm(p.position.y)
+                except Exception:
+                    continue
+                # KiCad library Y is up; schematic Y is down.
+                dx, dy = lx, -ly
+                if orient == 3:      # SSO_180
+                    dx, dy = -dx, -dy
+                elif orient == 2:    # SSO_90
+                    dx, dy = -dy, dx
+                elif orient == 4:    # SSO_270
+                    dx, dy = dy, -dx
+                if mx:
+                    dx = -dx
+                if my:
+                    dy = -dy
+                points.append((ox + dx, oy + dy))
+        return points
+
+    def check_junctions(self, tol_mm: float = 0.02) -> Dict[str, Any]:
+        """Find every wire T-connection that is missing a junction dot.
+
+        Pins are counted as branches, so a T of two wire ends + a supply pin
+        is detected.  ``missing_count == 0`` / ``clean == true`` means all
+        joins have dots.  Call after drawing ALL wires (a junction added before
+        its last supporting wire is dropped on save).
+        """
+        from . import junctions as jn
+        wires, _ = self._collect_wires()
+        existing = [(_nm_to_mm(it.position.x), _nm_to_mm(it.position.y))
+                    for it in self._sch().get_items()
+                    if type(it).__name__ == "Junction"]
+        pins = self._collect_pin_positions()
+        missing = jn.find_missing_junctions(wires, existing, tol_mm, pins)
+        return {
+            "wires": len(wires),
+            "junctions": len(existing),
+            "pins": len(pins),
+            "missing_count": len(missing),
+            "missing": [m.as_dict() for m in missing],
+            "clean": len(missing) == 0,
+        }
+
+    def auto_fix_junctions(self, tol_mm: float = 0.02) -> Dict[str, Any]:
+        """Split through-wires at T-taps and add every missing junction.
+
+        Safety: each coordinate is repaired AT MOST once (tracked in ``done``)
+        and there is a hard iteration cap, so a tap whose junction KiCad refuses
+        to persist can never spin forever duplicating wires.  Geometry is
+        re-read each pass because splitting changes wire indices.
+        """
+        from . import junctions as jn
+        sch = self._sch()
+        added: List[dict] = []
+        done: List[Tuple[float, float]] = []  # coords already repaired
+        split = 0
+        skipped: List[dict] = []
+
+        def seen(x, y):
+            return any(abs(x - px) < tol_mm and abs(y - py) < tol_mm
+                       for px, py in done)
+
+        for _ in range(64):
+            rep = self.check_junctions(tol_mm)
+            if rep["clean"]:
+                break
+            # Pick the first missing site we have NOT already attempted.
+            site = next((s for s in rep["missing"]
+                         if not seen(s["x"], s["y"])), None)
+            if site is None:
+                # Every reported site was already repaired -> KiCad is not
+                # persisting a dot there. Stop instead of looping forever.
+                skipped = rep["missing"]
+                break
+            x, y = site["x"], site["y"]
+            done.append((x, y))  # mark BEFORE mutating, so no repeat
+
+            wires, items = self._collect_wires()
+            pins = self._collect_pin_positions()
+            # Fresh detection (no junctions) to get accurate split indices.
+            fresh = jn.find_missing_junctions(wires, [], tol_mm, pins)
+            target = next((m for m in fresh
+                           if abs(m.x - x) < tol_mm and abs(m.y - y) < tol_mm),
+                          None)
+            if target is None:
+                continue
+            for wi in target.split_wires:
+                if wi >= len(items):
+                    continue
+                w = wires[wi]
+                sch.remove_items([items[wi]])
+                self.add_wire(w[0], w[1], x, y)
+                self.add_wire(x, y, w[2], w[3])
+                split += 1
+            self.add_junction(x, y)
+            added.append({"x": x, "y": y, "split": len(target.split_wires)})
+            time.sleep(0.1)
+
+        remaining = self.check_junctions(tol_mm)
+        return {
+            "junctions_added": len(added),
+            "wires_split": split,
+            "details": added,
+            "remaining_missing": remaining["missing_count"],
+            "unfixable": skipped,
+            "clean": remaining["clean"],
+        }
+
     def auto_fix_overlaps(self, step_mm: float = 2.54, max_iter: int = 12) -> Dict[str, Any]:
         """Auto-resolve text overlaps by nudging the lower item downward.
 
@@ -1020,6 +1166,76 @@ class SchematicBridge:
         remaining = self.check_overlaps()["count"]
         return {"moves": moved, "remaining_overlaps": remaining,
                 "clean": remaining == 0}
+
+    # ------------------------------------------------------------------ ERC
+    def run_erc(self, save_first: bool = True) -> Dict[str, Any]:
+        """Run KiCad's Electrical Rules Check on the current schematic.
+
+        ERC is a READ-ONLY check: we save the GUI document first (so the check
+        sees the latest edits), then shell out to ``kicad-cli sch erc`` on the
+        saved file.  No headless re-draw is involved — the GUI stays untouched.
+
+        Returns every violation with type/severity/description/position, plus
+        ``count`` and ``clean``.  Use it as the final gate after drawing.
+        """
+        import json as _json
+        import os as _os
+        import subprocess as _sp
+        import tempfile
+        from . import compat
+
+        if save_first:
+            try:
+                self.save()
+            except Exception:
+                pass
+        path = getattr(self, "_path", "")
+        if not path or not _os.path.isfile(path):
+            return {"ok": False, "error": f"Schematic file not found: {path}",
+                    "count": -1, "clean": False}
+        cli = None
+        for cand in compat._candidate_cli_paths():
+            if _os.path.isfile(cand):
+                cli = cand
+                break
+        if not cli:
+            return {"ok": False, "error": "kicad-cli not found",
+                    "count": -1, "clean": False}
+        out = _os.path.join(tempfile.gettempdir(), "kicad_mcp_erc.json")
+        try:
+            if _os.path.exists(out):
+                _os.remove(out)
+        except Exception:
+            pass
+        cmd = [cli, "sch", "erc", "--severity-all", "--format", "json",
+               "-o", out, path]
+        try:
+            _sp.run(cmd, timeout=60, check=False, **compat._no_window_kwargs())
+        except Exception as e:
+            return {"ok": False, "error": str(e), "count": -1, "clean": False}
+        violations: List[dict] = []
+        try:
+            data = _json.load(open(out, encoding="utf-8"))
+            for sheet in data.get("sheets", []):
+                for v in sheet.get("violations", []):
+                    items = []
+                    for it in v.get("items", []):
+                        pos = it.get("pos", {})
+                        items.append({
+                            "description": it.get("description", ""),
+                            "x": pos.get("x"), "y": pos.get("y"),
+                        })
+                    violations.append({
+                        "type": v.get("type", ""),
+                        "severity": v.get("severity", ""),
+                        "description": v.get("description", ""),
+                        "items": items,
+                    })
+        except Exception as e:
+            return {"ok": False, "error": f"parse ERC report: {e}",
+                    "count": -1, "clean": False}
+        return {"ok": True, "count": len(violations),
+                "clean": len(violations) == 0, "violations": violations}
 
     # ------------------------------------------------------------------ output
     def netlist(self) -> Dict[str, Any]:

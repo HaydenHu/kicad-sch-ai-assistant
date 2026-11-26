@@ -511,10 +511,18 @@ class SchAiAssistantDialog(wx.Dialog):
         """Create the settings dialog with API, Symbol and Footprint settings."""
         self.settings_dlg = wx.Dialog(self, title=T("settings_title"),
             style=wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER)
-        self.settings_dlg.SetSize((460, 1120))
+        # Two-column layout: service-related settings on the left, chip
+        # parameters on the right. Keeps the dialog short instead of a single
+        # 1100px-tall scroll column.
+        self.settings_dlg.SetSize((940, 620))
+        self.settings_dlg.SetMinSize((760, 480))
         pan = wx.ScrolledWindow(self.settings_dlg)
-        pan.SetScrollbars(1, 1, 460, 1120)
+        pan.SetScrollbars(1, 1, 940, 620)
         sz = wx.BoxSizer(wx.VERTICAL)
+        # Columns: left = API + MCP, right = Symbol + Footprint.
+        cols = wx.BoxSizer(wx.HORIZONTAL)
+        left_col = wx.BoxSizer(wx.VERTICAL)
+        right_col = wx.BoxSizer(wx.VERTICAL)
 
         # ── API Settings Section ──
         ab = wx.StaticBox(pan, label=T("api_settings"))
@@ -560,7 +568,7 @@ class SchAiAssistantDialog(wx.Dialog):
         a_sz.Add(btn_row, 0, wx.EXPAND|wx.RIGHT|wx.LEFT, 6)
 
 
-        sz.Add(a_sz, 0, wx.EXPAND|wx.ALL, 8)
+        left_col.Add(a_sz, 0, wx.EXPAND|wx.ALL, 8)
 
         # ── Symbol Settings Section ──
         sb = wx.StaticBox(pan, label=T("symbol_settings"))
@@ -591,7 +599,7 @@ class SchAiAssistantDialog(wx.Dialog):
         self.show_names_cb = wx.CheckBox(sb, label=T("show_names"))
         self.show_names_cb.SetValue(True)
         s_sz.Add(self.show_names_cb, 0, wx.LEFT|wx.BOTTOM, 8)
-        sz.Add(s_sz, 0, wx.EXPAND|wx.ALL, 8)
+        right_col.Add(s_sz, 0, wx.EXPAND|wx.ALL, 8)
 
         # ── Footprint Settings Section ──
         fb = wx.StaticBox(pan, label=T("footprint_settings"))
@@ -612,7 +620,7 @@ class SchAiAssistantDialog(wx.Dialog):
         _fp_spin("body_height", "fp_body_h_ctrl", 1.0, 0.1, 200.0, 0.1)
         _fp_spin("courtyard_margin", "fp_cy_ctrl", 0.25, 0.0, 5.0, 0.05, 2)
         _fp_spin("silk_width", "fp_silk_ctrl", 0.12, 0.01, 1.0, 0.01, 2)
-        sz.Add(f_sz, 0, wx.EXPAND|wx.ALL, 8)
+        right_col.Add(f_sz, 0, wx.EXPAND|wx.ALL, 8)
 
         # ── MCP Settings Section ──
         mb = wx.StaticBox(pan, label=T("mcp_settings"))
@@ -631,7 +639,12 @@ class SchAiAssistantDialog(wx.Dialog):
         self.mcp_mode_choice = wx.Choice(mb, choices=[T("mcp_mode_gui"), T("mcp_mode_headless")])
         self.mcp_mode_choice.SetSelection(0 if mcfg.get("mcp_mode", "gui") == "gui" else 1)
         m_sz.Add(self.mcp_mode_choice, 0, wx.EXPAND|wx.ALL, 4)
-        sz.Add(m_sz, 0, wx.EXPAND|wx.ALL, 8)
+        left_col.Add(m_sz, 0, wx.EXPAND|wx.ALL, 8)
+
+        # Assemble the two columns, then the button row underneath.
+        cols.Add(left_col, 1, wx.EXPAND|wx.ALL, 4)
+        cols.Add(right_col, 1, wx.EXPAND|wx.ALL, 4)
+        sz.Add(cols, 1, wx.EXPAND)
 
         # ── Dialog Buttons ──
         bb = wx.StdDialogButtonSizer()
@@ -645,6 +658,8 @@ class SchAiAssistantDialog(wx.Dialog):
         sz.Add(bb, 0, wx.EXPAND|wx.ALL, 8)
 
         pan.SetSizer(sz)
+        self.settings_dlg.Layout()
+        pan.FitInside()  # scroll extent follows the two-column content
 
     def _on_model_change(self, event):
         """Auto-update endpoint and api_key when a preset is selected."""
