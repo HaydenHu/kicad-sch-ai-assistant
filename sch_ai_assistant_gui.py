@@ -670,11 +670,14 @@ class SchAiAssistantDialog(wx.Dialog):
         mcp_sz.Add(m_sz, 0, wx.EXPAND | wx.ALL, 6)
         mcp_page.SetSizer(mcp_sz)
 
-        # Stack all pages; only the selected one is visible.
-        for i, page in enumerate(pages):
+        # ListBox order is API / MCP / Symbol / Footprint, but pages were
+        # appended in build order API / Symbol / Footprint / MCP. Map them
+        # explicitly so each nav item shows its own settings.
+        pages_by_category = [pages[0], pages[3], pages[1], pages[2]]
+        for i, page in enumerate(pages_by_category):
             content_sz.Add(page, 1, wx.EXPAND)
             page.Show(i == 0)
-        self._settings_pages = pages
+        self._settings_pages = pages_by_category
 
         # ── Dialog Buttons ──
         dlg_sz = wx.BoxSizer(wx.VERTICAL)
