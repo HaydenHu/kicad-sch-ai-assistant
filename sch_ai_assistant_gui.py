@@ -509,24 +509,38 @@ class SchAiAssistantDialog(wx.Dialog):
         panel.SetDropTarget(DropTarget(self._load_file))
 
     def _create_settings_dlg(self):
-        """Create the settings dialog with API, Symbol and Footprint settings."""
+        """Create the settings dialog with a category nav and one page at a time."""
         self.settings_dlg = wx.Dialog(self, title=T("settings_title"),
-            style=wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER)
-        # Two-column layout: service-related settings on the left, chip
-        # parameters on the right. Keeps the dialog short instead of a single
-        # 1100px-tall scroll column.
-        self.settings_dlg.SetSize((940, 620))
-        self.settings_dlg.SetMinSize((760, 480))
-        pan = wx.ScrolledWindow(self.settings_dlg)
-        pan.SetScrollbars(1, 1, 940, 620)
-        sz = wx.BoxSizer(wx.VERTICAL)
-        # Columns: left = API + MCP, right = Symbol + Footprint.
-        cols = wx.BoxSizer(wx.HORIZONTAL)
-        left_col = wx.BoxSizer(wx.VERTICAL)
-        right_col = wx.BoxSizer(wx.VERTICAL)
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        # Small dialog: left category navigation, right single settings page.
+        self.settings_dlg.SetSize((760, 520))
+        self.settings_dlg.SetMinSize((660, 460))
 
-        # ── API Settings Section ──
-        ab = wx.StaticBox(pan, label=T("api_settings"))
+        root = wx.BoxSizer(wx.HORIZONTAL)
+        categories = [
+            T("api_settings"),
+            T("mcp_settings"),
+            T("symbol_settings"),
+            T("footprint_settings"),
+        ]
+        nav = wx.ListBox(self.settings_dlg, choices=categories, style=wx.LB_SINGLE)
+        nav.SetMinSize((150, -1))
+        nav.SetSelection(0)
+        nav.Bind(wx.EVT_LISTBOX, self._on_settings_nav)
+        self._settings_nav = nav
+        root.Add(nav, 0, wx.EXPAND | wx.ALL, 8)
+
+        content = wx.Panel(self.settings_dlg)
+        content_sz = wx.BoxSizer(wx.VERTICAL)
+        content.SetSizer(content_sz)
+        self._settings_content = content
+        root.Add(content, 1, wx.EXPAND | wx.ALL, 8)
+        pages = []
+
+        # ── Page 1: API Settings ──
+        api_page = wx.Panel(content)
+        pages.append(api_page)
+        ab = wx.StaticBox(api_page, label=T("api_settings"))
         a_sz = wx.StaticBoxSizer(ab, wx.VERTICAL)
 
         # Model: editable dropdown with presets (select a preset or type a custom name)
@@ -569,10 +583,14 @@ class SchAiAssistantDialog(wx.Dialog):
         a_sz.Add(btn_row, 0, wx.EXPAND|wx.RIGHT|wx.LEFT, 6)
 
 
-        left_col.Add(a_sz, 0, wx.EXPAND|wx.ALL, 8)
+        api_sz = wx.BoxSizer(wx.VERTICAL)
+        api_sz.Add(a_sz, 0, wx.EXPAND | wx.ALL, 6)
+        api_page.SetSizer(api_sz)
 
-        # ── Symbol Settings Section ──
-        sb = wx.StaticBox(pan, label=T("symbol_settings"))
+        # ── Page 2: Symbol Settings ──
+        sym_page = wx.Panel(content)
+        pages.append(sym_page)
+        sb = wx.StaticBox(sym_page, label=T("symbol_settings"))
         s_sz = wx.StaticBoxSizer(sb, wx.VERTICAL)
 
         s_sz.Add(wx.StaticText(sb, label=T("symbol_name")+":"), 0, wx.TOP|wx.LEFT, 6)
@@ -600,10 +618,14 @@ class SchAiAssistantDialog(wx.Dialog):
         self.show_names_cb = wx.CheckBox(sb, label=T("show_names"))
         self.show_names_cb.SetValue(True)
         s_sz.Add(self.show_names_cb, 0, wx.LEFT|wx.BOTTOM, 8)
-        right_col.Add(s_sz, 0, wx.EXPAND|wx.ALL, 8)
+        sym_sz = wx.BoxSizer(wx.VERTICAL)
+        sym_sz.Add(s_sz, 0, wx.EXPAND | wx.ALL, 6)
+        sym_page.SetSizer(sym_sz)
 
-        # ── Footprint Settings Section ──
-        fb = wx.StaticBox(pan, label=T("footprint_settings"))
+        # ── Page 3: Footprint Settings ──
+        fp_page = wx.Panel(content)
+        pages.append(fp_page)
+        fb = wx.StaticBox(fp_page, label=T("footprint_settings"))
         f_sz = wx.StaticBoxSizer(fb, wx.VERTICAL)
 
         f_sz.Add(wx.StaticText(fb, label=T("fp_name")+":"), 0, wx.TOP|wx.LEFT, 6)
@@ -621,10 +643,14 @@ class SchAiAssistantDialog(wx.Dialog):
         _fp_spin("body_height", "fp_body_h_ctrl", 1.0, 0.1, 200.0, 0.1)
         _fp_spin("courtyard_margin", "fp_cy_ctrl", 0.25, 0.0, 5.0, 0.05, 2)
         _fp_spin("silk_width", "fp_silk_ctrl", 0.12, 0.01, 1.0, 0.01, 2)
-        right_col.Add(f_sz, 0, wx.EXPAND|wx.ALL, 8)
+        fp_sz = wx.BoxSizer(wx.VERTICAL)
+        fp_sz.Add(f_sz, 0, wx.EXPAND | wx.ALL, 6)
+        fp_page.SetSizer(fp_sz)
 
-        # ── MCP Settings Section ──
-        mb = wx.StaticBox(pan, label=T("mcp_settings"))
+        # ── Page 4: MCP Settings ──
+        mcp_page = wx.Panel(content)
+        pages.append(mcp_page)
+        mb = wx.StaticBox(mcp_page, label=T("mcp_settings"))
         m_sz = wx.StaticBoxSizer(mb, wx.VERTICAL)
         mcfg = self._mcp_settings()
         m_sz.Add(wx.StaticText(mb, label=T("mcp_python_label")+":"), 0, wx.TOP|wx.LEFT, 6)
@@ -640,27 +666,42 @@ class SchAiAssistantDialog(wx.Dialog):
         self.mcp_mode_choice = wx.Choice(mb, choices=[T("mcp_mode_gui"), T("mcp_mode_headless")])
         self.mcp_mode_choice.SetSelection(0 if mcfg.get("mcp_mode", "gui") == "gui" else 1)
         m_sz.Add(self.mcp_mode_choice, 0, wx.EXPAND|wx.ALL, 4)
-        left_col.Add(m_sz, 0, wx.EXPAND|wx.ALL, 8)
+        mcp_sz = wx.BoxSizer(wx.VERTICAL)
+        mcp_sz.Add(m_sz, 0, wx.EXPAND | wx.ALL, 6)
+        mcp_page.SetSizer(mcp_sz)
 
-        # Assemble the two columns, then the button row underneath.
-        cols.Add(left_col, 1, wx.EXPAND|wx.ALL, 4)
-        cols.Add(right_col, 1, wx.EXPAND|wx.ALL, 4)
-        sz.Add(cols, 1, wx.EXPAND)
+        # Stack all pages; only the selected one is visible.
+        for i, page in enumerate(pages):
+            content_sz.Add(page, 1, wx.EXPAND)
+            page.Show(i == 0)
+        self._settings_pages = pages
 
         # ── Dialog Buttons ──
+        dlg_sz = wx.BoxSizer(wx.VERTICAL)
+        dlg_sz.Add(root, 1, wx.EXPAND)
         bb = wx.StdDialogButtonSizer()
-        ok_btn = wx.Button(pan, wx.ID_OK, T("ok"))
-        cancel_btn = wx.Button(pan, wx.ID_CANCEL, T("cancel"))
+        ok_btn = wx.Button(self.settings_dlg, wx.ID_OK, T("ok"))
+        cancel_btn = wx.Button(self.settings_dlg, wx.ID_CANCEL, T("cancel"))
         bb.AddButton(ok_btn)
         bb.AddButton(cancel_btn)
         bb.Realize()
         ok_btn.Bind(wx.EVT_BUTTON, lambda e: (self._save_mcp_settings(), self.settings_dlg.EndModal(0)))
         cancel_btn.Bind(wx.EVT_BUTTON, lambda e: self.settings_dlg.EndModal(0))
-        sz.Add(bb, 0, wx.EXPAND|wx.ALL, 8)
+        dlg_sz.Add(bb, 0, wx.EXPAND | wx.ALL, 8)
 
-        pan.SetSizer(sz)
+        self.settings_dlg.SetSizer(dlg_sz)
         self.settings_dlg.Layout()
-        pan.FitInside()  # scroll extent follows the two-column content
+
+    def _on_settings_nav(self, event):
+        """Show only the settings page selected in the left navigation."""
+        sel = event.GetSelection()
+        for i, page in enumerate(getattr(self, "_settings_pages", [])):
+            page.Show(i == sel)
+        content = getattr(self, "_settings_content", None)
+        if content is not None:
+            content.Layout()
+        self.settings_dlg.Layout()
+        event.Skip()
 
     def _on_model_change(self, event):
         """Auto-update endpoint and api_key when a preset is selected."""
