@@ -1,7 +1,7 @@
 """Schematic text-overlap detection helpers (pure geometry, no IPC).
 
-Used by ``SchematicBridge.check_overlaps`` and by the ``check_overlaps`` /
-``auto_fix_overlaps`` MCP tools.  The goal: catch overlapping labels/fields
+Used by ``SchematicBridge.check_overlaps`` and by the ``sch_check_overlaps`` /
+``sch_auto_fix_overlaps`` MCP tools.  The goal: catch overlapping labels/fields
 *at draw time* so a schematic is clean on the first pass instead of needing
 manual cleanup afterwards.
 

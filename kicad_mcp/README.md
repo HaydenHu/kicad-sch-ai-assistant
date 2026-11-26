@@ -63,38 +63,46 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 }
 ```
 
+## 工具命名规范
+
+所有工具按对象统一加前缀，看名字即可判断操作对象：
+
+- **`sch_`** = 原理图（eeschema）：符号、导线、标签、网表
+- **`pcb_`** = 电路板（pcbnew）：封装、走线、过孔、板框
+- **`kicad_status`** = 通用诊断（唯一不带前缀的工具）
+
 ## 工具列表（45 个）
 
-诊断/库：`kicad_status`、`list_symbol_libraries`、`search_symbols`、`get_symbol_pins`
+诊断/库：`kicad_status`、`sch_list_symbol_libraries`、`sch_search_symbols`、`sch_get_symbol_pins`
 
-文档：`create_schematic`、`open_schematic`、`save_schematic`、`close_schematic`
+文档：`sch_create`、`sch_open`、`sch_save`、`sch_close`
 
-绘制：`place_symbol`、`set_symbol_value`、`set_symbol_field`、`get_symbols`、`add_wire`、`add_junction`、`add_label`、`fix_label`、`add_text`、`add_no_connect`
+绘制：`sch_place_symbol`、`sch_set_symbol_value`、`sch_set_symbol_field`、`sch_get_symbols`、`sch_add_wire`、`sch_add_junction`、`sch_add_label`、`sch_fix_label`、`sch_add_text`、`sch_add_no_connect`
 
-封装分配：`set_symbol_footprint`、`assign_symbol_footprints`、`get_symbol_footprints`；封装查找：`list_footprint_libraries`、`search_footprints`
+封装分配：`sch_set_symbol_footprint`、`sch_assign_symbol_footprints`、`sch_get_symbol_footprints`；封装查找：`pcb_list_footprint_libraries`、`pcb_search_footprints`
 
-校验：`get_netlist`、`get_schematic_sexp`
+校验：`sch_get_netlist`、`sch_get_sexp`
 
-## 调整符号字段位置/角度（set_symbol_field）
+## 调整符号字段位置/角度（sch_set_symbol_field）
 
 修复编号/数值文字重叠、压在符号或导线上，只改文字元数据，不动电气连接，GUI 模式实时可见：
 
 ```python
 # 把 C1 的数值移到 (118.11, 86.36) 并固定不自动排布
-set_symbol_field("C1", "value", x=118.11, y=86.36, auto_place=False)
+sch_set_symbol_field("C1", "value", x=118.11, y=86.36, auto_place=False)
 
 # 符号旋转 90° 时，字段 angle=90 才会水平显示（KiCad 角度相对符号）
-set_symbol_field("Q1", "ref", x=91.44, y=61.0, angle=90, auto_place=False)
-set_symbol_field("Q1", "val", x=91.44, y=63.5, angle=90, auto_place=False)
+sch_set_symbol_field("Q1", "ref", x=91.44, y=61.0, angle=90, auto_place=False)
+sch_set_symbol_field("Q1", "val", x=91.44, y=63.5, angle=90, auto_place=False)
 
 # field 支持 reference/ref、value/val、footprint/fp；x/y/angle/auto_place 可省略
 ```
 
-改完调用 `save_schematic()` 持久化。网络标签（VOUT/VBAT）必须贴在导线上，移动时只能沿同一条导线平移。
+改完调用 `sch_save()` 持久化。网络标签（VOUT/VBAT）必须贴在导线上，移动时只能沿同一条导线平移。
 
 ## 重叠检测（画完即验，一步到位）
 
-绘图后调用 `check_overlaps()` 一次即可拿到全图重叠报告，`clean=true` 表示零重叠、无需事后手工修补。检测覆盖 4 类：
+绘图后调用 `sch_check_overlaps()` 一次即可拿到全图重叠报告，`clean=true` 表示零重叠、无需事后手工修补。检测覆盖 4 类：
 
 | 类型 | 说明 |
 |---|---|
@@ -105,27 +113,27 @@ set_symbol_field("Q1", "val", x=91.44, y=63.5, angle=90, auto_place=False)
 
 ```python
 # 画完一批后立即检测
-r = check_overlaps()
+r = sch_check_overlaps()
 # r = {clean: bool, count: int, text_overlaps: n, symbol_overlaps: n,
 #      overlaps: [{type, a, b, area_mm2, hint?}, ...]}
 
 # 放置时就避让（推荐）——电源符号不再同轴堆叠
-place_symbol("power:PWR_FLAG", x, y, avoid_overlap=True)
-add_text("说明", x, y, avoid_overlap=True)   # 文字自动下移到空位
+sch_place_symbol("power:PWR_FLAG", x, y, avoid_overlap=True)
+sch_add_text("说明", x, y, avoid_overlap=True)   # 文字自动下移到空位
 
-# 兜底自动修复自由文字/标签重叠（符号字段不动，用 set_symbol_field 单独调）
-auto_fix_overlaps()
+# 兜底自动修复自由文字/标签重叠（符号字段不动，用 sch_set_symbol_field 单独调）
+sch_auto_fix_overlaps()
 ```
 
 关键点：隐藏字段（footprint/datasheet/电源符号的 Reference）不计入检测；KiCad 10.99 字段的 `text.attributes.visible` 恒为 True，真正的可见性在 `field.proto.visible`。
 
 ### 网络标签自动吸附 + 左右镜像（防止悬空端点和"文字下方没线"）
 
-导线末端那个空心小方框表示"悬空未连接"——原因是标签锚点没精确落在导线端点上。此外，即使吸附成功，如果标签文字朝导线反方向延伸（例如导线从左来，文字却画在线头右侧），文字下方就没有线，看起来仍像悬空。`add_label` 同时解决这两点：
+导线末端那个空心小方框表示"悬空未连接"——原因是标签锚点没精确落在导线端点上。此外，即使吸附成功，如果标签文字朝导线反方向延伸（例如导线从左来，文字却画在线头右侧），文字下方就没有线，看起来仍像悬空。`sch_add_label` 同时解决这两点：
 
 ```python
 # 给导线末端加标签：即使坐标差 1-2mm，也会自动吸附到最近导线端点
-add_label("VOUT", 130.5, 76.2)   # 自动移到端点 (132.08, 76.2)
+sch_add_label("VOUT", 130.5, 76.2)   # 自动移到端点 (132.08, 76.2)
 
 # 还会按导线方向自动左右镜像：
 #   导线从左来 -> spin_style=SLSS_LEFT -> 锚点在文字右端、文字向左压在导线上方
@@ -137,7 +145,7 @@ add_label("VOUT", 130.5, 76.2)   # 自动移到端点 (132.08, 76.2)
 规则：
 - 标签锚点必须**正好落在导线端点**（不是导线中间），否则 KiCad 显示悬空方框。吸附只认电气导线（`SLT_WIRE`），不认图形线。
 - KiCad 标签的角度/对齐由 **`spin_style`** 决定，直接设 `text.attributes.angle`/`horizontal_alignment` 会被覆盖。`SLSS_LEFT` 才会把放置点移到文字右方（即"左右镜像"）。
-- 修复已画好的标签：`fix_label("VOUT")` 会重新吸附并按导线方向镜像，不必删掉重画。
+- 修复已画好的标签：`sch_fix_label("VOUT")` 会重新吸附并按导线方向镜像，不必删掉重画。
 
 ## 封装分配（通过 IPC API）
 
@@ -145,14 +153,14 @@ add_label("VOUT", 130.5, 76.2)   # 自动移到端点 (132.08, 76.2)
 
 ```python
 # 放置时直接带封装
-place_symbol("Device:R", 50.8, 50.8, reference="R1", value="10k",
+sch_place_symbol("Device:R", 50.8, 50.8, reference="R1", value="10k",
              footprint="Resistor_SMD:R_0603_1608Metric")
 
 # 给已放置的符号分配
-set_symbol_footprint("C1", "Capacitor_SMD:C_0603_1608Metric")
+sch_set_symbol_footprint("C1", "Capacitor_SMD:C_0603_1608Metric")
 
 # 批量分配
-assign_symbol_footprints({
+sch_assign_symbol_footprints({
     "U1": "Package_SO:JEITA_SOIC-8_3.9x4.9mm_P1.27mm",
     "Q1": "Package_TO_SOT_THT:TO-92",
     "D1": "Package_TO_SOT_SMD:SOT-23",
@@ -160,33 +168,33 @@ assign_symbol_footprints({
 })
 
 # 查找可用封装
-search_footprints("SOIC-8")      # -> Package_SO:JEITA_SOIC-8_3.9x4.9mm_P1.27mm ...
-list_footprint_libraries("LED_SMD")
-get_symbol_footprints()          # -> {"R1": "Resistor_SMD:R_0603_1608Metric", ...}
+pcb_search_footprints("SOIC-8")      # -> Package_SO:JEITA_SOIC-8_3.9x4.9mm_P1.27mm ...
+pcb_list_footprint_libraries("LED_SMD")
+sch_get_symbol_footprints()          # -> {"R1": "Resistor_SMD:R_0603_1608Metric", ...}
 ```
 
-封装字段会随 `save_schematic` 写入 `.kicad_sch` 的 `(property "Footprint" "…")`，可直接用于 PCB 同步。GUI 模式下每次调用都会在 eeschema 里实时更新。
+封装字段会随 `sch_save` 写入 `.kicad_sch` 的 `(property "Footprint" "…")`，可直接用于 PCB 同步。GUI 模式下每次调用都会在 eeschema 里实时更新。
 
 ## PCB 绘制（通过 IPC API）
 
-所有 PCB 工具同样走 KiCad IPC，不写 S-expression。板管理：`create_pcb`、`open_pcb`、`save_pcb`、`get_pcb_info`、`clear_pcb`。绘制：`place_footprint`、`set_footprint_position`、`set_footprint_rotation`、`set_footprint_value`、`assign_pad_net`、`add_track`、`add_route`、`add_via`、`add_board_shape`、`add_board_text`；查询：`get_footprints`、`get_board_items`、`get_netlist_pcb`、`search_footprints`。
+所有 PCB 工具同样走 KiCad IPC，不写 S-expression。板管理：`pcb_create`、`pcb_open`、`pcb_save`、`pcb_get_info`、`pcb_clear`。绘制：`pcb_place_footprint`、`pcb_set_footprint_position`、`pcb_set_footprint_rotation`、`pcb_set_footprint_value`、`pcb_assign_pad_net`、`pcb_add_track`、`pcb_add_route`、`pcb_add_via`、`pcb_add_shape`、`pcb_add_text`；查询：`pcb_get_footprints`、`pcb_get_items`、`pcb_get_netlist`、`pcb_search_footprints`。
 
 ```python
-create_pcb("D:/projects/demo.kicad_pcb")
-place_footprint("Resistor_SMD:R_0603_1608Metric", 100, 100, reference="R1", value="1k")
-assign_pad_net("R1", "1", "VCC")
-add_track(100, 100, 110, 100, layer="F.Cu", width=0.25, net="VCC")
-add_via(110, 100, net="VCC")
-add_board_shape("segment", [[90,90],[120,90]], layer="Edge.Cuts", width=0.1)
-add_board_text("HELLO", 105, 92, layer="F.SilkS")
-save_pcb()
+pcb_create("D:/projects/demo.kicad_pcb")
+pcb_place_footprint("Resistor_SMD:R_0603_1608Metric", 100, 100, reference="R1", value="1k")
+pcb_assign_pad_net("R1", "1", "VCC")
+pcb_add_track(100, 100, 110, 100, layer="F.Cu", width=0.25, net="VCC")
+pcb_add_via(110, 100, net="VCC")
+pcb_add_shape("segment", [[90,90],[120,90]], layer="Edge.Cuts", width=0.1)
+pcb_add_text("HELLO", 105, 92, layer="F.SilkS")
+pcb_save()
 ```
 
-**走线转角规则**：不要用多条 `add_track` 首尾相接画折线（会留下 90° 硬转角）。改用 `add_route(points, layer, width, net, chamfer=0.5)`，传入有序折线路径点，它会在每个正交 90° 拐点自动插入倒角、转成 45° 转角；倒角长度默认 0.5 mm，且不会超过相邻线段长度的一半。已是 45° 的段落原样保留。
+**走线转角规则**：不要用多条 `pcb_add_track` 首尾相接画折线（会留下 90° 硬转角）。改用 `pcb_add_route(points, layer, width, net, chamfer=0.5)`，传入有序折线路径点，它会在每个正交 90° 拐点自动插入倒角、转成 45° 转角；倒角长度默认 0.5 mm，且不会超过相邻线段长度的一半。已是 45° 的段落原样保留。
 
 ```python
 # 3 点折线 -> 两个 45° 转角，共 5 段走线
-add_route([[100,96],[100,90],[110,90],[110,96]], net="OUT", chamfer=0.5)
+pcb_add_route([[100,96],[100,90],[110,90],[110,96]], net="OUT", chamfer=0.5)
 ```
 
 完整示例：`python -m kicad_mcp.examples.pcb_rc_filter D:/projects/rc.kicad_pcb --headless`，生成板经 `kicad-cli pcb drc` 验证为 **0 违规、0 未连接焊盘**，全部走线段落落在 45° 网格、所有转角均为 45°。
@@ -196,12 +204,12 @@ add_route([[100,96],[100,90],[110,90],[110,96]], net="OUT", chamfer=0.5)
 ## 用法要点
 
 - 所有坐标单位为 **mm**，使用 1.27 mm 网格，导线端点必须与引脚/标签精确重合才建立连接。
-- `get_symbol_pins(lib_id)` 返回库符号引脚的相对坐标，**绝对位置 = 放置点 + 相对坐标**（Y 方向同号）。
+- `sch_get_symbol_pins(lib_id)` 返回库符号引脚的相对坐标，**绝对位置 = 放置点 + 相对坐标**（Y 方向同号）。
 - 库符号引脚相对坐标示例：`Device:R` pin1=(0,-3.81)、pin2=(0,+3.81)；`BC547` C=(+2.54,-5.08)、B=(-5.08,0)、E=(+2.54,+5.08)；`Device:LED` K=(-3.81,0)、A=(+3.81,0)。
 - 电源网络建议加 `power:PWR_FLAG` 以免 ERC 报 `power_pin_not_driven`。
-- 交叉耦合节点（双三极管多谐振荡器的 C1/C2）用真实导线连接，并在每个分支点 `add_junction`；两条不同网络的导线交叉时**不加**节点，表示不连接。示例原理图包含 12 个 junction、30 条 wire、0 个 label。
-- 电源符号（`VCC`/`GND`）与 `PWR_FLAG` 不要放在同一坐标，否则重叠；bridge 示例把 PWR_FLAG 放到总线末端之外的独立 x 上。所有电源符号与电阻/发射极的 T 型接入点都要 `add_junction`。
-- **junction 创建时机**：KiCad 只在「该坐标已有 ≥3 条导线端点」时才保留 junction；若在最后一条汇聚导线之前调用 `add_junction`，该节点会在保存时被静默丢弃。正确做法是先画完所有导线，最后统一加 junction；穿过式导线要在抽头点拆成两段，使节点落在公共端点。`bridge.add_junction` 文档与两个示例均已遵循。
+- 交叉耦合节点（双三极管多谐振荡器的 C1/C2）用真实导线连接，并在每个分支点 `sch_add_junction`；两条不同网络的导线交叉时**不加**节点，表示不连接。示例原理图包含 12 个 junction、30 条 wire、0 个 label。
+- 电源符号（`VCC`/`GND`）与 `PWR_FLAG` 不要放在同一坐标，否则重叠；bridge 示例把 PWR_FLAG 放到总线末端之外的独立 x 上。所有电源符号与电阻/发射极的 T 型接入点都要 `sch_add_junction`。
+- **junction 创建时机**：KiCad 只在「该坐标已有 ≥3 条导线端点」时才保留 junction；若在最后一条汇聚导线之前调用 `sch_add_junction`，该节点会在保存时被静默丢弃。正确做法是先画完所有导线，最后统一加 junction；穿过式导线要在抽头点拆成两段，使节点落在公共端点。`bridge.add_junction` 文档与两个示例均已遵循。
 - **重复运行**：`bridge.clear_schematic()` 在绘制前清空当前页所有图元，两个示例都会调用，因此 GUI 模式重绘不会叠加出第二份符号/导线。
 - **旋转与引脚方向**：`Connector_Generic:Conn_01x02` 在 rotation=0 时引脚位于放置点左侧（x−5.08），rotation=180 时位于右侧。左侧 UART 接口用 180，右侧 A/B 总线接口用 0。`Device:LED` 默认 K 在左、A 在右；rotation=180 时相反，示例用它把 LED 阳极朝向限流电阻，避免交叉线。
 - 所有坐标必须是 1.27 mm 的整数倍，否则 ERC 会报 `endpoint_off_grid`（例如 94.0 应改为 93.98）。

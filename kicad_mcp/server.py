@@ -95,7 +95,7 @@ def kicad_status() -> str:
 
 
 @mcp.tool()
-def list_symbol_libraries(nickname: str = "", limit: int = 40) -> str:
+def sch_list_symbol_libraries(nickname: str = "", limit: int = 40) -> str:
     """List symbol lib_ids available in KiCad, optionally filtered by library nickname.
 
     Args:
@@ -110,7 +110,7 @@ def list_symbol_libraries(nickname: str = "", limit: int = 40) -> str:
 
 
 @mcp.tool()
-def search_symbols(query: str, limit: int = 30) -> str:
+def sch_search_symbols(query: str, limit: int = 30) -> str:
     """Search KiCad symbol libraries by substring, e.g. 'NPN', 'BC547', 'R'.
 
     Args:
@@ -125,7 +125,7 @@ def search_symbols(query: str, limit: int = 30) -> str:
 
 
 @mcp.tool()
-def list_footprint_libraries(nickname: str = "", limit: int = 40) -> str:
+def pcb_list_footprint_libraries(nickname: str = "", limit: int = 40) -> str:
     """List available footprint lib_ids, optionally filtered by library nickname.
 
     Args:
@@ -140,7 +140,7 @@ def list_footprint_libraries(nickname: str = "", limit: int = 40) -> str:
 
 
 @mcp.tool()
-def search_footprints(query: str, limit: int = 30) -> str:
+def pcb_search_footprints(query: str, limit: int = 30) -> str:
     """Search footprint libraries by substring, e.g. '0603', 'SOT-23', 'Resistor_SMD:R_'.
 
     Args:
@@ -156,7 +156,7 @@ def search_footprints(query: str, limit: int = 30) -> str:
 
 # ------------------------------------------------------------------- document
 @mcp.tool()
-def create_schematic(path: str) -> str:
+def sch_create(path: str) -> str:
     """Create a new empty schematic at path and make it the active document.
 
     Args:
@@ -171,7 +171,7 @@ def create_schematic(path: str) -> str:
 
 
 @mcp.tool()
-def open_schematic(path: str) -> str:
+def sch_open(path: str) -> str:
     """Open an existing schematic and make it the active document."""
     try:
         r = _get_bridge().open(path, create=False)
@@ -182,7 +182,7 @@ def open_schematic(path: str) -> str:
 
 
 @mcp.tool()
-def save_schematic(path: str = "") -> str:
+def sch_save(path: str = "") -> str:
     """Save the active schematic. Optionally save as a different path."""
     try:
         saved = _get_bridge().save(path or None)
@@ -192,7 +192,7 @@ def save_schematic(path: str = "") -> str:
 
 
 @mcp.tool()
-def close_schematic() -> str:
+def sch_close() -> str:
     """Close the active schematic and stop its headless IPC server."""
     try:
         global _bridge
@@ -206,7 +206,7 @@ def close_schematic() -> str:
 
 # ------------------------------------------------------------------- placement
 @mcp.tool()
-def place_symbol(
+def sch_place_symbol(
     lib_id: str,
     x: float,
     y: float,
@@ -242,7 +242,7 @@ def place_symbol(
 
 
 @mcp.tool()
-def get_symbol_pins(lib_id: str) -> str:
+def sch_get_symbol_pins(lib_id: str) -> str:
     """Get a library symbol's pin numbers/names and relative positions (mm, Y-up).
 
     Use this to plan exact wire endpoints before placing a symbol.
@@ -257,7 +257,7 @@ def get_symbol_pins(lib_id: str) -> str:
 
 
 @mcp.tool()
-def set_symbol_value(reference: str, value: str) -> str:
+def sch_set_symbol_value(reference: str, value: str) -> str:
     """Change a placed symbol's value field by its reference designator."""
     try:
         changed = _get_bridge().set_value(reference, value)
@@ -267,7 +267,7 @@ def set_symbol_value(reference: str, value: str) -> str:
 
 
 @mcp.tool()
-def set_symbol_field(
+def sch_set_symbol_field(
     reference: str,
     field: str,
     x: float = None,
@@ -278,7 +278,7 @@ def set_symbol_field(
     """Adjust a placed symbol's text field position, angle and/or auto-place.
 
     Only the field's text metadata changes — electrical connections are untouched.
-    Changes appear live in the GUI. Call save_schematic() afterwards to persist.
+    Changes appear live in the GUI. Call sch_save() afterwards to persist.
 
     Args:
         reference: symbol designator, e.g. 'R1'.
@@ -300,7 +300,7 @@ def set_symbol_field(
 
 
 @mcp.tool()
-def set_symbol_footprint(reference: str, footprint: str) -> str:
+def sch_set_symbol_footprint(reference: str, footprint: str) -> str:
     """Assign a footprint lib_id to a placed symbol by reference designator.
 
     Args:
@@ -315,7 +315,7 @@ def set_symbol_footprint(reference: str, footprint: str) -> str:
 
 
 @mcp.tool()
-def assign_symbol_footprints(assignments: Dict[str, str]) -> str:
+def sch_assign_symbol_footprints(assignments: Dict[str, str]) -> str:
     """Assign footprints to many symbols in one call, keyed by reference.
 
     Example: {"R1": "Resistor_SMD:R_0603_1608Metric",
@@ -330,7 +330,7 @@ def assign_symbol_footprints(assignments: Dict[str, str]) -> str:
 
 
 @mcp.tool()
-def get_symbol_footprints() -> str:
+def sch_get_symbol_footprints() -> str:
     """Return the Footprint field of every symbol on the current schematic."""
     try:
         fps = _get_bridge().get_footprints()
@@ -340,7 +340,7 @@ def get_symbol_footprints() -> str:
 
 
 @mcp.tool()
-def get_symbols() -> str:
+def sch_get_symbols() -> str:
     """List all placed symbols with reference, value, position and pins."""
     try:
         syms = _get_bridge().get_symbols()
@@ -350,7 +350,7 @@ def get_symbols() -> str:
 
 
 @mcp.tool()
-def add_wire(x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> str:
+def sch_add_wire(x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> str:
     """Add a wire (or bus) segment between two points in mm.
 
     Endpoints must exactly coincide with pin endpoints / other wires to
@@ -364,7 +364,7 @@ def add_wire(x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> s
 
 
 @mcp.tool()
-def add_junction(x: float, y: float) -> str:
+def sch_add_junction(x: float, y: float) -> str:
     """Add a junction dot at (x, y) mm where wires join."""
     try:
         jid = _get_bridge().add_junction(x, y)
@@ -374,7 +374,7 @@ def add_junction(x: float, y: float) -> str:
 
 
 @mcp.tool()
-def add_label(text: str, x: float, y: float, rotation: int = 0,
+def sch_add_label(text: str, x: float, y: float, rotation: int = 0,
               snap: bool = True) -> str:
     """Add a local net label (e.g. 'VCC', 'GND', 'BASE1') at (x, y) mm.
 
@@ -382,7 +382,7 @@ def add_label(text: str, x: float, y: float, rotation: int = 0,
     within 3mm, then mirrored via spin_style (NOT the mirrored flag, which
     flips glyphs into "TUOV") so the glyphs extend back OVER the wire with a
     wire beneath them — no dangling stub, no text hanging off the unconnected
-    end.  Use fix_label() to repair labels drawn before this fix.
+    end.  Use sch_fix_label() to repair labels drawn before this fix.
     """
     try:
         lid = _get_bridge().add_label(text, x, y, rotation, snap)
@@ -392,7 +392,7 @@ def add_label(text: str, x: float, y: float, rotation: int = 0,
 
 
 @mcp.tool()
-def fix_label(text: str, snap: bool = True) -> str:
+def sch_fix_label(text: str, snap: bool = True) -> str:
     """Repair an existing local label so its anchor is connected and mirrored.
 
     Snaps the label named ``text`` onto the nearest wire endpoint and mirrors
@@ -407,7 +407,7 @@ def fix_label(text: str, snap: bool = True) -> str:
 
 
 @mcp.tool()
-def add_text(text: str, x: float, y: float, size: float = 1.27,
+def sch_add_text(text: str, x: float, y: float, size: float = 1.27,
              avoid_overlap: bool = False) -> str:
     """Add free graphic text (a note/title) at (x, y) mm.
 
@@ -422,7 +422,7 @@ def add_text(text: str, x: float, y: float, size: float = 1.27,
 
 
 @mcp.tool()
-def check_overlaps(min_area: float = 0.05) -> str:
+def sch_check_overlaps(min_area: float = 0.05) -> str:
     """Detect overlapping text/labels/symbol-fields on the current schematic.
 
     Call this right after drawing: count==0 / clean==true means the sheet has
@@ -435,7 +435,7 @@ def check_overlaps(min_area: float = 0.05) -> str:
 
 
 @mcp.tool()
-def auto_fix_overlaps(step_mm: float = 2.54, max_iter: int = 12) -> str:
+def sch_auto_fix_overlaps(step_mm: float = 2.54, max_iter: int = 12) -> str:
     """Auto-resolve text overlaps by nudging overlapping notes/labels down.
 
     Only free text and net labels are moved (symbol fields are left alone).
@@ -449,7 +449,7 @@ def auto_fix_overlaps(step_mm: float = 2.54, max_iter: int = 12) -> str:
 
 
 @mcp.tool()
-def add_no_connect(x: float, y: float) -> str:
+def sch_add_no_connect(x: float, y: float) -> str:
     """Add a no-connect (X) marker at (x, y) mm."""
     try:
         nid = _get_bridge().add_no_connect(x, y)
@@ -459,7 +459,7 @@ def add_no_connect(x: float, y: float) -> str:
 
 
 @mcp.tool()
-def get_netlist() -> str:
+def sch_get_netlist() -> str:
     """Get the connectivity netlist of the active schematic (net names)."""
     try:
         return _ok({"ok": True, **_get_bridge().netlist()})
@@ -468,7 +468,7 @@ def get_netlist() -> str:
 
 
 @mcp.tool()
-def get_schematic_sexp() -> str:
+def sch_get_sexp() -> str:
     """Get the active schematic as KiCad S-expression text (for inspection)."""
     try:
         return _get_bridge().get_schematic_text()
@@ -478,7 +478,7 @@ def get_schematic_sexp() -> str:
 
 # ------------------------------------------------------------------------ PCB
 @mcp.tool()
-def create_pcb(path: str) -> str:
+def pcb_create(path: str) -> str:
     """Create a new empty .kicad_pcb and make it the active board.
 
     GUI mode needs pcbnew open with the target board, so use --mode headless
@@ -492,7 +492,7 @@ def create_pcb(path: str) -> str:
 
 
 @mcp.tool()
-def open_pcb(path: str) -> str:
+def pcb_open(path: str) -> str:
     """Attach to an existing PCB (headless) or verify it is open in pcbnew (GUI)."""
     try:
         r = _get_pcb_bridge().open(path, create=False)
@@ -502,7 +502,7 @@ def open_pcb(path: str) -> str:
 
 
 @mcp.tool()
-def save_pcb(path: str = "") -> str:
+def pcb_save(path: str = "") -> str:
     """Save the active board, optionally to a new path."""
     try:
         saved = _get_pcb_bridge().save(path or None)
@@ -512,7 +512,7 @@ def save_pcb(path: str = "") -> str:
 
 
 @mcp.tool()
-def get_pcb_info() -> str:
+def pcb_get_info() -> str:
     """Return board summary: layer count, footprints, tracks, vias, nets, mode."""
     try:
         return _ok({"ok": True, **_get_pcb_bridge().board_info()})
@@ -521,7 +521,7 @@ def get_pcb_info() -> str:
 
 
 @mcp.tool()
-def clear_pcb() -> str:
+def pcb_clear() -> str:
     """Remove every item from the active board (use before a fresh layout)."""
     try:
         n = _get_pcb_bridge().clear_board()
@@ -531,7 +531,7 @@ def clear_pcb() -> str:
 
 
 @mcp.tool()
-def place_footprint(
+def pcb_place_footprint(
     lib_id: str,
     x: float,
     y: float,
@@ -558,7 +558,7 @@ def place_footprint(
 
 
 @mcp.tool()
-def get_footprints() -> str:
+def pcb_get_footprints() -> str:
     """List all footprints on the active board with position, pads and nets."""
     try:
         fps = _get_pcb_bridge().get_footprints()
@@ -568,7 +568,7 @@ def get_footprints() -> str:
 
 
 @mcp.tool()
-def set_footprint_position(reference: str, x: float, y: float) -> str:
+def pcb_set_footprint_position(reference: str, x: float, y: float) -> str:
     """Move a footprint by reference designator to (x, y) mm."""
     try:
         moved = _get_pcb_bridge().set_footprint_position(reference, x, y)
@@ -578,7 +578,7 @@ def set_footprint_position(reference: str, x: float, y: float) -> str:
 
 
 @mcp.tool()
-def set_footprint_rotation(reference: str, rotation: float) -> str:
+def pcb_set_footprint_rotation(reference: str, rotation: float) -> str:
     """Rotate a footprint by reference designator (degrees)."""
     try:
         changed = _get_pcb_bridge().set_footprint_rotation(reference, rotation)
@@ -588,7 +588,7 @@ def set_footprint_rotation(reference: str, rotation: float) -> str:
 
 
 @mcp.tool()
-def set_footprint_value(reference: str, value: str) -> str:
+def pcb_set_footprint_value(reference: str, value: str) -> str:
     """Change a footprint's value field by reference designator."""
     try:
         changed = _get_pcb_bridge().set_footprint_value(reference, value)
@@ -598,7 +598,7 @@ def set_footprint_value(reference: str, value: str) -> str:
 
 
 @mcp.tool()
-def assign_pad_net(reference: str, pad: str, net: str) -> str:
+def pcb_assign_pad_net(reference: str, pad: str, net: str) -> str:
     """Assign a net name to one pad of a placed footprint.
 
     Use this after importing a schematic netlist, or to build simple boards
@@ -612,7 +612,7 @@ def assign_pad_net(reference: str, pad: str, net: str) -> str:
 
 
 @mcp.tool()
-def add_track(
+def pcb_add_track(
     x1: float,
     y1: float,
     x2: float,
@@ -636,7 +636,7 @@ def add_track(
 
 
 @mcp.tool()
-def add_route(
+def pcb_add_route(
     points: list,
     layer: str = "F.Cu",
     width: float = 0.25,
@@ -654,7 +654,7 @@ def add_route(
         chamfer: corner cutback in mm (default 0.5, capped at half the shorter
             adjacent segment).
 
-    Prefer this over chaining add_track calls, which leave 90° corners.
+    Prefer this over chaining pcb_add_track calls, which leave 90° corners.
     Returns the number and IDs of the created segments.
     """
     try:
@@ -665,7 +665,7 @@ def add_route(
 
 
 @mcp.tool()
-def add_via(
+def pcb_add_via(
     x: float,
     y: float,
     net: str = "",
@@ -681,7 +681,7 @@ def add_via(
 
 
 @mcp.tool()
-def add_board_shape(
+def pcb_add_shape(
     kind: str,
     points: list,
     layer: str = "F.SilkS",
@@ -704,7 +704,7 @@ def add_board_shape(
 
 
 @mcp.tool()
-def add_board_text(
+def pcb_add_text(
     text: str,
     x: float,
     y: float,
@@ -720,7 +720,7 @@ def add_board_text(
 
 
 @mcp.tool()
-def get_board_items() -> str:
+def pcb_get_items() -> str:
     """List tracks, vias and text on the active board."""
     try:
         return _ok({"ok": True, **_get_pcb_bridge().get_board_items()})
@@ -729,7 +729,7 @@ def get_board_items() -> str:
 
 
 @mcp.tool()
-def get_netlist_pcb() -> str:
+def pcb_get_netlist() -> str:
     """Return net names currently present on the active board."""
     try:
         nets = [n.name for n in _get_pcb_bridge()._brd().get_nets()]
