@@ -379,12 +379,29 @@ def add_label(text: str, x: float, y: float, rotation: int = 0,
     """Add a local net label (e.g. 'VCC', 'GND', 'BASE1') at (x, y) mm.
 
     snap=True (default): auto-snap the label onto the nearest wire endpoint
-    within 3mm and place the text above the wire — prevents dangling-end
-    squares and labels sitting on top of wires.
+    within 3mm, then mirrored via spin_style (NOT the mirrored flag, which
+    flips glyphs into "TUOV") so the glyphs extend back OVER the wire with a
+    wire beneath them — no dangling stub, no text hanging off the unconnected
+    end.  Use fix_label() to repair labels drawn before this fix.
     """
     try:
         lid = _get_bridge().add_label(text, x, y, rotation, snap)
         return _ok({"ok": True, "id": lid})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def fix_label(text: str, snap: bool = True) -> str:
+    """Repair an existing local label so its anchor is connected and mirrored.
+
+    Snaps the label named ``text`` onto the nearest wire endpoint and mirrors
+    the glyphs to the side the wire runs on, so the text sits ABOVE the wire
+    with a wire beneath it (no dangling stub).  Use this to fix labels drawn
+    before the mirror fix, e.g. a 'VOUT' floating off the wire's right end.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().fix_label(text, snap)})
     except Exception as e:
         return _err(e)
 

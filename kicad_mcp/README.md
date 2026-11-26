@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 44 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 45 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -19,7 +19,7 @@ kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
   bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
   pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
-  server.py       FastMCP 工具定义（stdio / streamable-http，42 工具）
+  server.py       FastMCP 工具定义（stdio / streamable-http，45 工具）
   _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
@@ -63,13 +63,13 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 }
 ```
 
-## 工具列表（44 个）
+## 工具列表（45 个）
 
 诊断/库：`kicad_status`、`list_symbol_libraries`、`search_symbols`、`get_symbol_pins`
 
 文档：`create_schematic`、`open_schematic`、`save_schematic`、`close_schematic`
 
-绘制：`place_symbol`、`set_symbol_value`、`set_symbol_field`、`get_symbols`、`add_wire`、`add_junction`、`add_label`、`add_text`、`add_no_connect`
+绘制：`place_symbol`、`set_symbol_value`、`set_symbol_field`、`get_symbols`、`add_wire`、`add_junction`、`add_label`、`fix_label`、`add_text`、`add_no_connect`
 
 封装分配：`set_symbol_footprint`、`assign_symbol_footprints`、`get_symbol_footprints`；封装查找：`list_footprint_libraries`、`search_footprints`
 
@@ -119,19 +119,25 @@ auto_fix_overlaps()
 
 关键点：隐藏字段（footprint/datasheet/电源符号的 Reference）不计入检测；KiCad 10.99 字段的 `text.attributes.visible` 恒为 True，真正的可见性在 `field.proto.visible`。
 
-### 网络标签自动吸附（防止悬空端点）
+### 网络标签自动吸附 + 左右镜像（防止悬空端点和"文字下方没线"）
 
-导线末端那个空心小方框表示"悬空未连接"——原因是标签没精确放在导线端点上。`add_label` 默认 `snap=True`：
+导线末端那个空心小方框表示"悬空未连接"——原因是标签锚点没精确落在导线端点上。此外，即使吸附成功，如果标签文字朝导线反方向延伸（例如导线从左来，文字却画在线头右侧），文字下方就没有线，看起来仍像悬空。`add_label` 同时解决这两点：
 
 ```python
 # 给导线末端加标签：即使坐标差 1-2mm，也会自动吸附到最近导线端点
 add_label("VOUT", 130.5, 76.2)   # 自动移到端点 (132.08, 76.2)
 
-# 文字自动设为 VA_BOTTOM，显示在导线上方，不会压在线上
-# 不需要精确算端点坐标，也不需要镜像（mirrored 会把字母反转成 TUOV）
+# 还会按导线方向自动左右镜像：
+#   导线从左来 -> spin_style=SLSS_LEFT -> 锚点在文字右端、文字向左压在导线上方
+#   导线从右来 -> spin_style=SLSS_RIGHT -> 锚点在文字左端、文字向右压在导线上方
+# 保证"文字下方有导线"且"线头无悬空方框"，字形仍正向可读。
+# 注意：不能用 mirrored=True——那会把字母翻转成 TUOV。
 ```
 
-规则：标签锚点必须**正好落在导线端点**（不是导线中间），否则 KiCad 显示悬空方框。吸附只认电气导线（`SLT_WIRE`），不认图形线。
+规则：
+- 标签锚点必须**正好落在导线端点**（不是导线中间），否则 KiCad 显示悬空方框。吸附只认电气导线（`SLT_WIRE`），不认图形线。
+- KiCad 标签的角度/对齐由 **`spin_style`** 决定，直接设 `text.attributes.angle`/`horizontal_alignment` 会被覆盖。`SLSS_LEFT` 才会把放置点移到文字右方（即"左右镜像"）。
+- 修复已画好的标签：`fix_label("VOUT")` 会重新吸附并按导线方向镜像，不必删掉重画。
 
 ## 封装分配（通过 IPC API）
 
@@ -226,7 +232,7 @@ kicad-cli sch erc <生成的 .kicad_sch>
 python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
 kicad-cli pcb drc <生成的 .kicad_pcb>
 
-# 3. MCP 协议端到端（44 工具：原理图 + PCB）
+# 3. MCP 协议端到端（45 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 

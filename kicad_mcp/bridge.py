@@ -678,25 +678,36 @@ class SchematicBridge:
 
     def _nearest_wire_endpoint(self, x_mm: float, y_mm: float,
                                tol_mm: float = 3.0):
-        """Find the nearest electrical wire endpoint within tol_mm.
+        """Find the nearest electrical wire endpoint and its inward direction.
 
         Labels must sit exactly ON a wire endpoint to connect; otherwise KiCad
-        shows a dangling end square (the exact VOUT defect).  Returns (x, y)
-        of the nearest endpoint, or None when nothing is close enough.
+        shows a dangling end square (the exact VOUT defect).  Returns
+        ``(x, y, dir_x, dir_y)`` where ``(dir_x, dir_y)`` is a unit vector
+        pointing from the endpoint *along* the wire (towards its other end).
+        The direction lets :meth:`add_label` mirror the text so it lies over
+        the wire instead of hanging off the disconnected end.  Returns None
+        when no wire endpoint is within tol_mm.
         """
         sch = self._sch()
-        best, best_d = None, tol_mm
+        best, best_d, best_dir = None, tol_mm, (0.0, 0.0)
         for it in sch.get_items():
             if type(it).__name__ != "SchematicLine":
                 continue
             if int(it.type) != int(SchematicLineType.SLT_WIRE):
                 continue  # graphic lines carry no net
-            for pt in (it.start, it.end):
+            for pt, other in ((it.start, it.end), (it.end, it.start)):
                 px, py = _nm_to_mm(pt.x), _nm_to_mm(pt.y)
                 d = ((px - x_mm) ** 2 + (py - y_mm) ** 2) ** 0.5
                 if d < best_d:
-                    best, best_d = (px, py), d
-        return best
+                    best_d = d
+                    best = (px, py)
+                    vx = _nm_to_mm(other.x) - px
+                    vy = _nm_to_mm(other.y) - py
+                    length = (vx * vx + vy * vy) ** 0.5
+                    best_dir = (vx / length, vy / length) if length else (0.0, 0.0)
+        if best is None:
+            return None
+        return (best[0], best[1], best_dir[0], best_dir[1])
 
     def add_label(self, text: str, x: float, y: float, rotation: int = 0,
                   snap: bool = True) -> str:
@@ -704,22 +715,101 @@ class SchematicBridge:
 
         With ``snap=True`` (default), the label is moved to the nearest wire
         endpoint within 3 mm, so it attaches to the wire instead of leaving
-        a dangling-end square.  Text alignment is set so the label renders
-        ABOVE the wire, never on top of it.
+        a dangling-end square.  The label is then *mirrored* (via ``spin_style``,
+        NOT the ``mirrored`` flag — that flips the glyphs into "TUOV") so its
+        connection anchor sits on the side where the wire actually runs:
+
+          * wire comes from the LEFT  -> ``SLSS_LEFT`` (anchor at text's RIGHT
+            edge): "VOUT" renders ABOVE the wire, text extending left;
+          * wire comes from the RIGHT -> ``SLSS_RIGHT`` (anchor at text's LEFT).
+
+        KiCad derives a label's angle/justification from ``spin_style``; setting
+        ``text.attributes.angle`` / ``horizontal_alignment`` is ignored for
+        labels.  ``SLSS_LEFT`` is the "left-right mirror" fix that guarantees a
+        wire beneath the glyphs and no dangling stub.
         """
-        # Snap to the nearest electrical wire endpoint to avoid dangling ends.
+        dir_x = 0.0
+        dir_y = 0.0
         if snap:
             ep = self._nearest_wire_endpoint(x, y)
             if ep is not None:
-                x, y = ep
+                x, y, dir_x, dir_y = ep
         lbl = LocalLabel()
         lbl.text.value = text
         lbl.position = _vec(x, y)
-        # v=3 (VA_BOTTOM) renders the text above the anchor point (the wire).
-        lbl.text.attributes.vertical_alignment = 3
-        lbl.text.attributes.horizontal_alignment = 1  # left of anchor
+        # A label's orientation comes from spin_style; KiCad overwrites any
+        # angle/horizontal_alignment set on the text attributes.  Choose the
+        # style so the text extends BACK over the wire (anchor on wire side).
+        from kipy.proto.schematic.schematic_types_pb2 import SchematicLabelSpinStyle as Spin
+        if abs(dir_x) >= abs(dir_y):
+            # Horizontal wire: mirror so text sits above it.
+            lbl.spin_style = Spin.SLSS_LEFT if dir_x < 0 else Spin.SLSS_RIGHT
+        else:
+            # Vertical wire: text runs up/down the wire direction.
+            lbl.spin_style = Spin.SLSS_UP if dir_y < 0 else Spin.SLSS_BOTTOM
         created = self._sch().create_items(lbl)[0]
         return str(created.id)
+
+    def fix_label(self, text: str, snap: bool = True) -> Dict[str, Any]:
+        """Repair an existing local label: connect + mirror it correctly.
+
+        Finds the first ``LocalLabel`` whose text equals ``text``, moves its
+        anchor onto the nearest wire endpoint and mirrors the glyphs to the
+        side the wire actually runs on (same rule as :meth:`add_label`).
+
+        This repairs labels placed before the mirror fix — e.g. a "VOUT" whose
+        anchor is at a wire's left-to-right end but whose text was rendered
+        to the RIGHT of that end, leaving no wire beneath it.  Uses
+        ``spin_style`` (the only label orientation KiCad actually honours).
+        """
+        from kipy.proto.schematic.schematic_types_pb2 import SchematicLabelSpinStyle as Spin
+
+        sch = self._sch()
+        target = None
+        for it in sch.get_items():
+            if type(it).__name__ != "LocalLabel":
+                continue
+            try:
+                if it.text.value == text:
+                    target = it
+                    break
+            except Exception:
+                pass
+        if target is None:
+            raise ValueError(f"No local label named {text!r} found on the sheet")
+
+        x = _nm_to_mm(target.position.x)
+        y = _nm_to_mm(target.position.y)
+        snapped = False
+        dir_x = dir_y = 0.0
+        if snap:
+            ep = self._nearest_wire_endpoint(x, y)
+            if ep is not None:
+                nx, ny, dir_x, dir_y = ep
+                snapped = abs(nx - x) > 1e-6 or abs(ny - y) > 1e-6
+                x, y = nx, ny
+        # Mirror so the text extends back over the wire, anchor on wire side.
+        if abs(dir_x) >= abs(dir_y):
+            spin = Spin.SLSS_LEFT if dir_x < 0 else Spin.SLSS_RIGHT
+            anchor_side = "right" if dir_x < 0 else "left"
+        else:
+            spin = Spin.SLSS_UP if dir_y < 0 else Spin.SLSS_BOTTOM
+            anchor_side = "bottom" if dir_y < 0 else "top"
+        target.position = _vec(x, y)
+        target.spin_style = spin
+        try:
+            sch.update_items(target)
+        except (AttributeError, ValueError, NotImplementedError):
+            # 10.99 UpdateItemsResponse may not unpack; the update still applies.
+            pass
+        return {
+            "text": text,
+            "x": round(x, 3),
+            "y": round(y, 3),
+            "snapped": snapped,
+            "anchor": anchor_side,
+            "spin_style": int(spin),
+        }
 
     def _find_clear_position(self, box, step_mm: float = 2.54,
                              max_try: int = 40) -> Tuple[float, float]:
