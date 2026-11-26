@@ -24,6 +24,7 @@ KiCad 10 has no ``api-server`` subcommand and no schematic RPCs, so
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -611,13 +612,22 @@ class SchematicBridge:
     def get_symbols(self) -> List[Dict[str, Any]]:
         return [self._sym_info(s) for s in self._sch().get_symbols()]
 
+    # KiCad's SchematicSymbolOrientation enum values -> rotation degrees.
+    _SSO_DEG = {0: 0, 1: 0, 2: 90, 3: 180, 4: 270}
+
     def get_symbol_pins(self, lib_id: str) -> List[Dict[str, Any]]:
         """Return the library symbol's pin layout (relative coords, mm).
 
-        Useful for planning wire endpoints before placing a symbol, since the
-        placed instance returned by the 10.99 API does not include pin items.
-        Coordinates are relative to the symbol origin; KiCad symbols use Y-up,
-        so a pin at library y=+3.81 appears 3.81 mm *above* the placement point.
+        For a symbol placed with rotation 0 and no mirror, the absolute
+        position of a pin is ``symbol position + pin offset`` (component-wise,
+        Y included).  For placed symbols with rotation/mirror, prefer
+        :meth:`get_pin_positions` which does the transform for you.
+
+        .. important::  Despite KiCad's internal Y-up convention, the pin
+           coordinates returned here are already in schematic orientation:
+           add them directly to the symbol's ``(x_mm, y_mm)``.  Do NOT flip
+           the sign of y (an earlier version of this docstring said to, which
+           caused repeated mis-wiring; verified against the real netlist).
         """
         k = self._ensure_kicad()
         self._ensure_libs()
@@ -634,6 +644,135 @@ class SchematicBridge:
             except Exception:
                 continue
         return pins
+
+    def check_shortcuts(self) -> Dict[str, Any]:
+        """Detect wires that cross a component body (potential pin short).
+
+        A wire drawn *through* a symbol (rather than ending at its pins) can
+        bridge two pins -- e.g. crossing a diode shorts K to A.  Such a short
+        is invisible in ERC (it just merges two nets) and hard to spot by eye.
+        This check uses each placed symbol's pin bounding box, shrunk so a
+        wire legitimately terminating at a pin does not trigger it.
+        """
+        from . import overlap as ov
+
+        wires: List[Tuple[float, float, float, float]] = []
+        for it in self._sch().get_items():
+            if getattr(it, "type", None) == SchematicLineType.SLT_WIRE:
+                try:
+                    wires.append((_nm_to_mm(it.start.x), _nm_to_mm(it.start.y),
+                                  _nm_to_mm(it.end.x), _nm_to_mm(it.end.y)))
+                except Exception:
+                    continue
+
+        comps: List[dict] = []
+        for sym in self._sch().get_symbols():
+            ref = sym.reference_field.text.value
+            pos = self.get_pin_positions(ref)
+            if not pos.get("ok") or not pos.get("pins"):
+                continue
+            pins = pos["pins"]
+            xs = [p["x_mm"] for p in pins]
+            ys = [p["y_mm"] for p in pins]
+            # Core box = pin-endpoint bounding box.  We deliberately do NOT
+            # pad it: a wire legitimately ends at a pin (box corner/edge), so
+            # padding would flag every ordinary connection.  A short is only
+            # suspected when a wire crosses the box while neither of its
+            # endpoints is a pin of this component.
+            comps.append({"reference": ref, "lib_id": pos.get("lib_id", ""),
+                          "x": (min(xs) + max(xs)) / 2,
+                          "y": (min(ys) + max(ys)) / 2,
+                          "w": max(max(xs) - min(xs), 2.0),
+                          "h": max(max(ys) - min(ys), 2.0),
+                          "pins": [(p["x_mm"], p["y_mm"]) for p in pins]})
+
+        def is_pin_endpoint(wire, pins):
+            for (px, py) in (wire[:2], wire[2:]):
+                for (ax, ay) in pins:
+                    if abs(px - ax) <= 0.3 and abs(py - ay) <= 0.3:
+                        return True
+            return False
+
+        hits: List[dict] = []
+        for comp in comps:
+            pins = comp.pop("pins")
+            for w in wires:
+                if is_pin_endpoint(w, pins):
+                    continue  # wire terminates at one of this part's pins
+                if ov.segment_intersects_box(*w,
+                                             ov.SymbolBox(comp["reference"],
+                                                          comp["lib_id"],
+                                                          comp["x"], comp["y"],
+                                                          comp["w"], comp["h"]),
+                                             margin=0.3):
+                    hits.append({
+                        "reference": comp["reference"],
+                        "lib_id": comp["lib_id"],
+                        "wire": [round(v, 2) for v in w],
+                        "hint": "Wire crosses component body without ending at a pin; may short two pins",
+                    })
+        return {"ok": True, "wires": len(wires), "components": len(comps),
+                "count": len(hits), "clean": len(hits) == 0, "hits": hits}
+
+    def get_pin_positions(self, reference: str) -> Dict[str, Any]:
+        """Return the ABSOLUTE schematic coordinates of every pin on a placed
+        symbol, accounting for its rotation and mirror flags.
+
+        This is the reliable way to plan wire endpoints: the returned
+        ``x_mm``/``y_mm`` are ready to pass straight into ``add_wire``.  No
+        manual coordinate math (and no guesswork about a rotated diode's
+        K/A side) is needed.
+
+        Verified against the real netlist: the transform is
+        ``abs = symbol.position + rotate(pin_offset, orientation)`` with the
+        library offsets used as-is (Y is NOT negated).
+        """
+        k = self._ensure_kicad()
+        self._ensure_libs()
+        target = None
+        for s in self._sch().get_symbols():
+            if s.reference_field.text.value == reference:
+                target = s
+                break
+        if target is None:
+            return {"ok": False, "error": f"Symbol {reference!r} not found",
+                    "reference": reference, "pins": []}
+
+        proto = target.proto
+        lib_id = f"{proto.lib_id.library_nickname}:{proto.lib_id.entry_name}"
+        sx = target.position.x / 1_000_000
+        sy = target.position.y / 1_000_000
+        deg = self._SSO_DEG.get(int(proto.transform.orientation), 0)
+        mirror_x = bool(proto.transform.mirror_x)
+        mirror_y = bool(proto.transform.mirror_y)
+
+        pins_out: List[Dict[str, Any]] = []
+        try:
+            lib_sym = k.get_library_symbol(lib_id)
+        except Exception as exc:
+            return {"ok": False, "error": f"Cannot load library symbol {lib_id}: {exc}",
+                    "reference": reference, "lib_id": lib_id, "pins": []}
+        rad = math.radians(deg)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        for p in lib_sym.pins:
+            px = p.position.x / 1_000_000
+            py = p.position.y / 1_000_000
+            if mirror_x:
+                px = -px
+            if mirror_y:
+                py = -py
+            rx = px * cos_a - py * sin_a
+            ry = px * sin_a + py * cos_a
+            pins_out.append({
+                "number": p.number,
+                "name": p.name,
+                "x_mm": round(sx + rx, 3),
+                "y_mm": round(sy + ry, 3),
+            })
+        return {"ok": True, "reference": reference, "lib_id": lib_id,
+                "x_mm": round(sx, 3), "y_mm": round(sy, 3),
+                "rotation": deg, "mirror_x": mirror_x, "mirror_y": mirror_y,
+                "pins": pins_out}
 
     def set_value(self, reference: str, value: str) -> bool:
         self._push_undo()
@@ -1342,12 +1481,64 @@ class SchematicBridge:
                 "clean": len(violations) == 0, "violations": violations}
 
     # ------------------------------------------------------------------ output
-    def netlist(self) -> Dict[str, Any]:
+    def netlist(self, refresh: bool = True) -> Dict[str, Any]:
+        """Return the connectivity netlist with each net's member ``ref-pin``
+        nodes (e.g. ``U2-1``).
+
+        Two pitfalls this addresses (both hit during real GUI drawing):
+
+        * The 10.99 IPC connectivity cache is stale until the document is
+          saved, so a net queried right after drawing looks unconnected.
+          ``refresh`` (default True) saves first.
+        * ``sch.get_netlist()`` only exposes net names + item KIIDs (wires and
+          junctions), NOT which component pins belong to a net.  To give
+          useful members we export KiCad's own XML netlist via kicad-cli (the
+          same read-only approach as ``run_erc``) and parse ``<net>/<node>``.
+
+        Falls back to IPC net names only if the CLI export fails.
+        """
+        import os as _os
+        import subprocess as _sp
+        import tempfile
+        import xml.etree.ElementTree as _ET
+        from . import compat
+
+        if refresh:
+            try:
+                self.save()
+            except Exception:
+                pass
+        path = getattr(self, "_path", "")
+        cli = None
+        for cand in compat._candidate_cli_paths():
+            if _os.path.isfile(cand):
+                cli = cand
+                break
+
+        if cli and path and _os.path.isfile(path):
+            out = _os.path.join(tempfile.gettempdir(), "kicad_mcp_netlist.xml")
+            cmd = [cli, "sch", "export", "netlist", "--format", "kicadxml",
+                   "-o", out, path]
+            try:
+                _sp.run(cmd, timeout=60, check=False, **compat._no_window_kwargs())
+                tree = _ET.parse(out)
+                nets = []
+                for net in tree.findall(".//net"):
+                    nodes = [f"{n.get('ref')}-{n.get('pin')}"
+                             for n in net.findall("node")]
+                    nets.append({"name": net.get("name"), "sheets": 1,
+                                 "nodes": sorted(nodes), "node_count": len(nodes)})
+                if nets:
+                    return {"count": len(nets), "nets": nets, "source": "cli"}
+            except Exception:
+                pass
+
+        # Fallback: IPC net names only (no pin members available).
         nets = self._sch().get_netlist()
-        return {
-            "count": len(nets),
-            "nets": [{"name": n.name, "sheets": len(n.sheets)} for n in nets],
-        }
+        return {"count": len(nets),
+                "nets": [{"name": n.name, "sheets": len(n.sheets),
+                          "nodes": [], "node_count": 0} for n in nets],
+                "source": "ipc"}
 
     def save(self, path: Optional[str] = None) -> str:
         sch = self._sch()

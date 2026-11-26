@@ -203,6 +203,34 @@ def make_textbox(
                    angle=angle, owner=owner)
 
 
+def wire_through_component(
+    wires: List[Tuple[float, float, float, float]],
+    components: List[dict],
+    margin: float = 0.35,
+) -> List[dict]:
+    """Detect wires that pass through a component body (short-circuit risk).
+
+    ``components`` is a list of ``{reference, lib_id, x, y, w, h}`` dicts.
+    A wire entering a symbol body and continuing out can bridge two pins
+    (e.g. a diode's K and A), silently shorting the part.  Endpoint touches
+    at the body edge are ignored via ``margin``.  Unlike ``symbol_overlaps``
+    this covers ALL components, not just power symbols.
+    """
+    out: List[dict] = []
+    for comp in components:
+        box = SymbolBox(label=comp["reference"], lib_id=comp.get("lib_id", ""),
+                        x=comp["x"], y=comp["y"], w=comp["w"], h=comp["h"])
+        for (x1, y1, x2, y2) in wires:
+            if segment_intersects_box(x1, y1, x2, y2, box, margin=margin):
+                out.append({
+                    "reference": comp["reference"],
+                    "lib_id": comp.get("lib_id", ""),
+                    "wire": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+                    "hint": "Wire crosses component body; reroute around the symbol or split at its pins to avoid shorting two pins",
+                })
+    return out
+
+
 def overlap_area(a: TextBox, b: TextBox) -> float:
     """AABB overlap area in mm^2 (0 when not overlapping)."""
     al, at, ar, ab = a.aabb()

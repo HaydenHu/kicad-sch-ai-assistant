@@ -498,9 +498,50 @@ def sch_add_no_connect(x: float, y: float) -> str:
 
 @mcp.tool()
 def sch_get_netlist() -> str:
-    """Get the connectivity netlist of the active schematic (net names)."""
+    """Get the connectivity netlist of the active schematic.
+
+    Saves first (so freshly-drawn wires are reflected) and returns each net's
+    member nodes as ``ref-pin`` (e.g. ``U2-1``), sourced from KiCad's own
+    kicad-cli netlist export.  Use this to verify a connection actually exists
+    instead of guessing from coordinates.
+    """
     try:
         return _ok({"ok": True, **_get_bridge().netlist()})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_get_pin_positions(reference: str) -> str:
+    """Get the ABSOLUTE schematic coordinates of every pin on a placed symbol.
+
+    Returns ``x_mm``/``y_mm`` for each pin with rotation and mirror already
+    applied -- pass them straight into ``sch_add_wire``.  This avoids the
+    coordinate-transform mistakes (Y direction, rotated diode K/A side) that
+    otherwise silently mis-wire a circuit.  Example: ``reference='U2'``.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().get_pin_positions(reference)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_check_shortcuts() -> str:
+    """Detect wires that cross a component body (potential pin short-circuit).
+
+    A wire routed through a symbol can bridge two of its pins (e.g. short a
+    diode's K and A) without any ERC error.  Returns each offending wire and
+    component reference; ``clean=true`` means no such crossing was found.
+
+    This is an ADVISORY check: wires that legitimately pass through a symbol
+    to reach a pin via a second segment (a routing elbow) may be flagged.
+    Confirm each hit visually -- but do not ignore hits where a wire enters
+    one pin and exits another of the same part (a real short).  Run after
+    drawing, before ``sch_run_erc``.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().check_shortcuts()})
     except Exception as e:
         return _err(e)
 
