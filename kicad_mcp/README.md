@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 54 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 61 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -19,7 +19,7 @@ kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
   bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
   pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
-  server.py       FastMCP 工具定义（stdio / streamable-http，54 工具）
+  server.py       FastMCP 工具定义（stdio / streamable-http，61 工具）
   _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
@@ -71,17 +71,18 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - **`pcb_`** = 电路板（pcbnew）：封装、走线、过孔、板框
 - **`kicad_status`** = 通用诊断（唯一不带前缀的工具）
 
-## 工具列表（54 个）
+## 工具列表（61 个）
 
 诊断/库：`kicad_status`、`sch_list_symbol_libraries`、`sch_search_symbols`、`sch_get_symbol_pins`、`sch_get_pin_positions`（返回已放置元件每个引脚的**绝对坐标**，含旋转/镜像，可直接传给 `sch_add_wire`；规划连线端点时优先用它，避免 Y 方向和旋转二极管 K/A 判错。`sch_get_symbol_pins` 的偏移直接加到元件坐标即可，不要再翻转 Y）
 
 文档：`sch_create`、`sch_open`、`sch_save`、`sch_close`
 
 绘制：`sch_place_symbol`、`sch_set_symbol_value`、`sch_set_symbol_field`、`sch_get_symbols`、`sch_add_wire`、`sch_add_junction`、`sch_add_label`、`sch_fix_label`、`sch_add_text`、`sch_add_no_connect`
+符号/标签调整：`sch_move_symbol`（移动/旋转/镜像元件，可选 `attach_wires` 让导线跟随引脚；镜像时禁止自动重接，见文档）、`sch_move_label`（移动标签并改方向，spin 1=LEFT/2=UP/3=RIGHT/4=BOTTOM）、`sch_rotate_symbol`（旋转180°修"连接器画反"）、`sch_move_wire_endpoint`（把导线端点移到指定坐标，如从元件本体移到真实引脚）
 
 封装分配：`sch_set_symbol_footprint`、`sch_assign_symbol_footprints`、`sch_get_symbol_footprints`；封装查找：`pcb_list_footprint_libraries`、`pcb_search_footprints`
 
-校验：`sch_get_netlist`（先自动保存再取，返回每个网络的 `ref-pin` 成员，来自 kicad-cli 原生网表）、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_check_shortcuts`（导线穿元件体的短路预警，辅助检查可能有拐点误报，需人工确认）、`sch_check_overlaps`、`sch_auto_fix_overlaps`、`sch_run_erc`、`sch_auto_layout_fields`（把"视觉拥挤但未相交"的字段/标签自动挪开，如 value 贴着相邻标签 2mm；只动 value 字段、不动编号，也不动贴线标签）
+校验：`sch_get_netlist`（先自动保存再取，返回每个网络的 `ref-pin` 成员，来自 kicad-cli 原生网表）、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_check_shortcuts`（导线穿元件体的短路预警，辅助检查可能有拐点误报，需人工确认）、`sch_check_overlaps`、`sch_auto_fix_overlaps`、`sch_run_erc`、`sch_auto_layout_fields`（把"视觉拥挤但未相交"的字段/标签自动挪开，如 value 贴着相邻标签 2mm；只动 value 字段、不动编号，也不动贴线标签）、`sch_check_wiring`（布线缺陷：导线端点停在本体内不在引脚、连接器引脚朝里被导线穿框、斜线）、`sch_fix_wire_endpoints`（把停在本体内的端点吸附到最近引脚）、`sch_fix_diagonal_wires`（斜线改正交折线）
 
 撤销/重做：`sch_undo`、`sch_redo`、`sch_undo_status`（每个绘制/编辑工具算一步；基于 IPC 的 create/delete 快照，GUI 与 headless 都可用。GUI 重启会重置撤销栈）
 
@@ -131,6 +132,7 @@ sch_set_symbol_field("Q1", "val", x=91.44, y=63.5, angle=90, auto_place=False)
 | 电源符号 vs 电源符号 | 如 PWR_FLAG 压在 +5V 正上方（同轴堆叠） |
 | 导线穿过电源符号 | 连线视觉上穿过符号本体 |
 | 文字压在电源符号上 | 标注与电源符号重叠 |
+| 文字/标签压在普通元件本体上 | 如竖排 `MCU_HOLD` 标签压在电阻 R5 上、GND 的数值压在电容 C4 极板上（`component_overlaps`）。元件本体框由符号定义的图形 `bounding_box()` 算出，含旋转/镜像；元件自身的 ref/value 不算重叠 |
 
 ```python
 # 画完一批后立即检测
@@ -145,6 +147,36 @@ sch_add_text("说明", x, y, avoid_overlap=True)   # 文字自动下移到空位
 # 兜底自动修复自由文字/标签重叠（符号字段不动，用 sch_set_symbol_field 单独调）
 sch_auto_fix_overlaps()
 ```
+
+竖排网络标签的方向角由 `spin_style` 决定（`text.attributes.angle` 对标签只读、不可信）。重叠/拥挤检测已改为：标签角度从 spin 推导、对齐用标签自身的 `justify`，因此 `(at x y 90) justify left bottom` 这种"从锚点向上延伸"的竖排标签能被正确测量，不会再漏报压在元件上的情况。
+
+## 布线缺陷检测与正交走线（避免斜线/导线插进符号）
+
+`sch_check_overlaps()` 只查文字/符号重叠，接线错误用 `sch_check_wiring()`：
+
+```python
+r = sch_check_wiring()
+# r = {clean, count, endpoints_in_body, connector_backwards, diagonal_wires,
+#      issues: [{type, reference, endpoint, nearest_pin, hint}, ...]}
+```
+
+| 类型 | 说明 | 自动修复 |
+|---|---|---|
+| `wire_endpoint_in_body` | 导线端点停在元件本体里、却不在任何引脚上（如 VOUT 竖线停在 LED 三角形中间） | `sch_fix_wire_endpoints()` 吸附到最近引脚；或 `sch_move_wire_endpoint(old_x,old_y,new_x,new_y)` 精确移到指定引脚 |
+| `connector_backwards` | 连接器引脚朝里、导线从引脚穿过符号框（连接器画反） | 换方向用 `sch_rotate_symbol(ref,180)` 或 `sch_move_symbol(ref, mirror_x=True)` |
+| `diagonal_wire` | 斜导线（原理图只允许水平/垂直） | `sch_fix_diagonal_wires()` 改成绕开元件的正交折线 |
+
+**从源头避免**（`sch_add_wire` 默认已开启）：
+
+- `snap_to_pins=True`：端点若落在元件本体内却不在引脚上，自动吸附到最近引脚（≤4mm）。
+- `orthogonal=True`：两个端点 x、y 都不同（本会是斜线）时，自动拆成水平/垂直折线，路径绕开元件本体（`orthogonal_waypoints` 在多个 L/ добlig 候选里选不穿元件的那条）。返回 `waypoints`、`was_diagonal`、`snapped`。
+
+```python
+sch_add_wire(264.16, 109.22, 260.35, 92.71)   # 自动变正交折线，不会画成斜线
+sch_add_wire(x1, y1, x2, y2, orthogonal=False) # 确实需要斜线时关闭
+```
+
+注意：镜像（`mirror_x`/`mirror_y`）会改变 KiCad 对引脚电气锚点的计算，`get_pin_positions` 对镜像符号的换算不可靠。因此 `sch_move_symbol(..., attach_wires=True)` 遇到镜像会**拒绝自动重接并警告**——此时先手动用 `sch_move_wire_endpoint` 对齐导线，再查 `sch_get_netlist` 确认 `ref-pin` 连通。旋转（orientation）不受此限制，`attach_wires=True` 可靠。
 
 关键点：隐藏字段（footprint/datasheet/电源符号的 Reference）不计入检测；KiCad 10.99 字段的 `text.attributes.visible` 恒为 True，真正的可见性在 `field.proto.visible`。
 
@@ -275,7 +307,7 @@ kicad-cli sch erc <生成的 .kicad_sch>
 python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
 kicad-cli pcb drc <生成的 .kicad_pcb>
 
-# 3. MCP 协议端到端（54 工具：原理图 + PCB）
+# 3. MCP 协议端到端（61 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 

@@ -775,6 +775,253 @@ class SchematicBridge:
                 "rotation": deg, "mirror_x": mirror_x, "mirror_y": mirror_y,
                 "pins": pins_out}
 
+    def move_wire_endpoint(self, old_x: float, old_y: float,
+                           new_x: float, new_y: float,
+                           tol: float = 0.1) -> Dict[str, Any]:
+        """Move any wire endpoint from (old_x,old_y) to (new_x,new_y) mm.
+
+        Use this to reroute a wire that terminates at a symbol body instead
+        of a pin — e.g. move a vertical wire's top end from an LED triangle's
+        centre to its A pin.  ``tol`` is the match radius.  All wire endpoints
+        matching the old position are moved (wires meeting there stay joined).
+        """
+        self._push_undo()
+        sch = self._sch()
+        moved = []
+        touched = []
+        for it in sch.get_items():
+            if (type(it).__name__ != "SchematicLine"
+                    or int(getattr(it, "type", 0)) != int(SchematicLineType.SLT_WIRE)):
+                continue
+            sx, sy = it.start.x / 1_000_000, it.start.y / 1_000_000
+            tx, ty = it.end.x / 1_000_000, it.end.y / 1_000_000
+            hit = False
+            if abs(sx - old_x) <= tol and abs(sy - old_y) <= tol:
+                it.start = _vec(new_x, new_y)
+                hit = True
+            if abs(tx - old_x) <= tol and abs(ty - old_y) <= tol:
+                it.end = _vec(new_x, new_y)
+                hit = True
+            if hit:
+                touched.append(it)
+                moved.append({"id": str(it.id),
+                              "from": [round(sx, 2), round(sy, 2),
+                                       round(tx, 2), round(ty, 2)]})
+        if touched:
+            try:
+                sch.update_items(touched)
+            except (AttributeError, ValueError, NotImplementedError):
+                pass
+        return {"ok": True, "moved": len(moved), "details": moved,
+                "new": [round(new_x, 3), round(new_y, 3)]}
+
+    def _wiring_context(self):
+        """Return (components, pins_by_ref, wires) for wiring diagnostics."""
+        sch = self._sch()
+        comps = self._collect_component_boxes()
+        pins_by_ref = {}
+        for c in comps:
+            r = self.get_pin_positions(c.label)
+            if r.get("ok"):
+                pins_by_ref[c.label] = r["pins"]
+        wires = [(it.start.x / 1_000_000, it.start.y / 1_000_000,
+                  it.end.x / 1_000_000, it.end.y / 1_000_000)
+                 for it in sch.get_items()
+                 if type(it).__name__ == "SchematicLine"
+                 and int(getattr(it, "type", 0)) == int(SchematicLineType.SLT_WIRE)]
+        return comps, pins_by_ref, wires
+
+    def fix_diagonal_wires(self) -> Dict[str, Any]:
+        """Replace every diagonal wire with an orthogonal (Manhattan) route.
+
+        Each diagonal segment is removed and rebuilt as horizontal/vertical
+        segments routed around component bodies (via
+        ``overlap.orthogonal_waypoints``).  Endpoints stay exactly where they
+        were, so connectivity is preserved.
+        """
+        from . import overlap as ov
+        self._push_undo()
+        sch = self._sch()
+        diag_items = []
+        for it in sch.get_items():
+            if (type(it).__name__ != "SchematicLine"
+                    or int(getattr(it, "type", 0)) != int(SchematicLineType.SLT_WIRE)):
+                continue
+            x1, y1, x2, y2 = (it.start.x / 1_000_000, it.start.y / 1_000_000,
+                              it.end.x / 1_000_000, it.end.y / 1_000_000)
+            if abs(x2 - x1) > 1e-3 and abs(y2 - y1) > 1e-3:
+                diag_items.append((it, x1, y1, x2, y2))
+        if not diag_items:
+            return {"ok": True, "fixed": 0, "remaining": 0, "clean": True}
+
+        comps = self._collect_component_boxes()
+        # Build all replacement wires first, then remove the diagonals.
+        new_lines = []
+        for it, x1, y1, x2, y2 in diag_items:
+            pts = ov.orthogonal_waypoints(x1, y1, x2, y2, comps)
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                ln = SchematicLine()
+                ln.start = _vec(ax, ay)
+                ln.end = _vec(bx, by)
+                ln.type = SchematicLineType.SLT_WIRE
+                new_lines.append(ln)
+        if diag_items:
+            sch.remove_items([d[0] for d in diag_items])
+        if new_lines:
+            sch.create_items(new_lines)
+        remaining = self.check_wiring()["diagonal_wires"]
+        return {"ok": True, "fixed": len(diag_items),
+                "segments_added": len(new_lines),
+                "remaining": remaining, "clean": remaining == 0}
+
+    def check_wiring(self) -> Dict[str, Any]:
+        """Detect wiring defects that pure overlap checks miss:
+          - ``endpoints_in_body``: a wire ends inside a component body but on
+            no pin (the "wire jammed into the glyph" defect).
+          - ``connector_backwards``: a connector's pins face into the wire so
+            it crosses the body (the "connector drawn backwards" defect).
+          - ``diagonal_wires``: non-orthogonal wire segments (sloppy diagonals).
+        """
+        from . import overlap as ov
+        comps, pins, wires = self._wiring_context()
+        in_body = ov.wire_endpoints_in_body(comps, pins, wires)
+        backwards = ov.connector_orientation_issues(comps, pins, wires)
+        diagonals = ov.diagonal_wires(wires)
+        return {
+            "wires": len(wires),
+            "components": len(comps),
+            "endpoints_in_body": len(in_body),
+            "connector_backwards": len(backwards),
+            "diagonal_wires": len(diagonals),
+            "count": len(in_body) + len(backwards) + len(diagonals),
+            "issues": in_body + backwards + diagonals,
+            "clean": not in_body and not backwards and not diagonals,
+        }
+
+    def fix_wire_endpoints(self, auto: bool = True) -> Dict[str, Any]:
+        """Snap wire endpoints that sit inside a component body onto the
+        nearest real pin.  Only endpoints clearly inside a body and farther
+        than 0.6mm from every pin are touched (safe: legitimate pin hooks are
+        left alone).  Returns how many endpoints were moved.
+        """
+        from . import overlap as ov
+        self._push_undo()
+        sch = self._sch()
+        comps, pins, wires_items = [], [], []
+        comps = self._collect_component_boxes()
+        for c in comps:
+            r = self.get_pin_positions(c.label)
+            if r.get("ok"):
+                pins[c.label] = r["pins"]
+        for it in sch.get_items():
+            if (type(it).__name__ == "SchematicLine"
+                    and int(getattr(it, "type", 0)) == int(SchematicLineType.SLT_WIRE)):
+                wires_items.append(it)
+        wires = [(it.start.x / 1_000_000, it.start.y / 1_000_000,
+                  it.end.x / 1_000_000, it.end.y / 1_000_000)
+                 for it in wires_items]
+        issues = ov.wire_endpoints_in_body(comps, pins, wires)
+        moved = []
+        touched = []
+        for iss in issues:
+            ex, ey = iss["endpoint"]
+            np = iss.get("nearest_pin")
+            if not np:
+                continue
+            for it in wires_items:
+                sx, sy = it.start.x / 1_000_000, it.start.y / 1_000_000
+                tx, ty = it.end.x / 1_000_000, it.end.y / 1_000_000
+                if abs(sx - ex) <= 1e-4 and abs(sy - ey) <= 1e-4:
+                    it.start = _vec(np["x_mm"], np["y_mm"])
+                    touched.append(it)
+                    moved.append({"wire": [sx, sy, tx, ty], "endpoint": "start",
+                                  "ref": iss["reference"], "to": [np["x_mm"], np["y_mm"]]})
+                    break
+                if abs(tx - ex) <= 1e-4 and abs(ty - ey) <= 1e-4:
+                    it.end = _vec(np["x_mm"], np["y_mm"])
+                    touched.append(it)
+                    moved.append({"wire": [sx, sy, tx, ty], "endpoint": "end",
+                                  "ref": iss["reference"], "to": [np["x_mm"], np["y_mm"]]})
+                    break
+        if touched:
+            try:
+                sch.update_items(touched)
+            except (AttributeError, ValueError, NotImplementedError):
+                pass
+        remaining = self.check_wiring()["count"]
+        return {"ok": True, "moved": len(moved), "details": moved,
+                "remaining": remaining, "clean": remaining == 0}
+
+    def rotate_symbol(self, reference: str, degrees: int = 180,
+                      attach_wires: bool = True) -> Dict[str, Any]:
+        """Rotate a placed symbol and re-attach any wires on its pins.
+
+        This fixes the "connector drawn backwards" defect: a connector whose
+        pins face into the wire (wire crosses the body).  Rotating 180 deg
+        flips the pins to the wire side.  Because a symbol rotation moves the
+        pins but NOT the wires, we detect wire endpoints sitting on the old
+        pin positions and snap them onto the matching (by pin number) new pin
+        positions, preserving connectivity.
+
+        ``degrees`` is snapped to the nearest of 0/90/180/270.  ``_SSO_DEG``
+        maps KiCad's orientation enum -> degrees; we invert it here.
+        """
+        self._push_undo()
+        # nearest allowed angle
+        allowed = (0, 90, 180, 270)
+        deg = min(allowed, key=lambda d: abs((d - degrees) % 360))
+        # enum -> deg is not 1:1 (0 and 1 both mean 0 deg); pick the enum
+        # that maps to our target degree.
+        deg_enum = next((k for k, v in self._SSO_DEG.items() if v == deg), 0)
+
+        sch = self._sch()
+        target = None
+        for s in sch.get_symbols():
+            if s.reference_field.text.value == reference:
+                target = s
+                break
+        if target is None:
+            raise ValueError(f"Symbol {reference!r} not found")
+
+        before = {p["number"]: (p["x_mm"], p["y_mm"])
+                  for p in self.get_pin_positions(reference)["pins"]}
+        old_enum = int(target.proto.transform.orientation)
+        target.proto.transform.orientation = deg_enum
+        try:
+            sch.update_items(target)
+        except (AttributeError, ValueError, NotImplementedError):
+            pass
+        after = {p["number"]: (p["x_mm"], p["y_mm"])
+                 for p in self.get_pin_positions(reference)["pins"]}
+
+        moved_wires = 0
+        if attach_wires:
+            tol = 0.6  # mm
+            for it in sch.get_items():
+                if type(it).__name__ != "SchematicLine":
+                    continue
+                sx, sy = it.start.x / 1_000_000, it.start.y / 1_000_000
+                ex, ey = it.end.x / 1_000_000, it.end.y / 1_000_000
+                for num, (ox, oy) in before.items():
+                    nx, ny = after.get(num, (ox, oy))
+                    if (nx, ny) == (ox, oy):
+                        continue
+                    # snap whichever endpoint is on the old pin position
+                    if abs(sx - ox) <= tol and abs(sy - oy) <= tol:
+                        it.start = _vec(nx, ny)
+                        moved_wires += 1
+                    if abs(ex - ox) <= tol and abs(ey - oy) <= tol:
+                        it.end = _vec(nx, ny)
+                        moved_wires += 1
+            try:
+                sch.update_items(target)
+            except (AttributeError, ValueError, NotImplementedError):
+                pass
+        return {"ok": True, "reference": reference,
+                "degrees": deg, "old_enum": old_enum, "new_enum": deg_enum,
+                "pins_before": before, "pins_after": after,
+                "wires_reattached": moved_wires}
+
     def set_value(self, reference: str, value: str) -> bool:
         self._push_undo()
         for sym in self._sch().get_symbols():
@@ -889,14 +1136,75 @@ class SchematicBridge:
                 out[sym.reference_field.text.value] = fp
         return out
 
-    def add_wire(self, x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> str:
+    def add_wire(self, x1: float, y1: float, x2: float, y2: float,
+                 bus: bool = False, snap_to_pins: bool = True,
+                 orthogonal: bool = True) -> Dict[str, Any]:
+        """Draw a wire between two points (mm).
+
+        ``snap_to_pins`` (default True) prevents the "wire jammed into symbol
+        body" defect: if an endpoint lands inside a component body but not on
+        any real pin, it is snapped to the nearest pin (within 4mm).
+
+        ``orthogonal`` (default True) prevents DIAGONAL wires: if the two
+        endpoints differ in both x and y, the wire is split into horizontal /
+        vertical segments via ``overlap.orthogonal_waypoints`` (which routes
+        around component bodies).  Set False to draw a raw straight segment.
+        """
+        from . import overlap as ov
         self._push_undo()
-        line = SchematicLine()
-        line.start = _vec(x1, y1)
-        line.end = _vec(x2, y2)
-        line.type = SchematicLineType.SLT_BUS if bus else SchematicLineType.SLT_WIRE
-        created = self._sch().create_items(line)[0]
-        return str(created.id)
+        snapped = []
+        comps = self._collect_component_boxes() if (snap_to_pins or orthogonal) else []
+        if snap_to_pins:
+            pins_by_ref = {}
+            for c in comps:
+                r = self.get_pin_positions(c.label)
+                if r.get("ok"):
+                    pins_by_ref[c.label] = r["pins"]
+            adj = []
+            for label, (px, py) in (("start", (x1, y1)), ("end", (x2, y2))):
+                hit = None
+                for comp in comps:
+                    cl, ct, cr, cb = comp.aabb()
+                    cl += 0.15; cr -= 0.15; ct += 0.15; cb -= 0.15
+                    if not (cl < px < cr and ct < py < cb):
+                        continue
+                    best, bp = float("inf"), None
+                    for p in pins_by_ref.get(comp.label, []):
+                        d = ((p["x_mm"] - px) ** 2 + (p["y_mm"] - py) ** 2) ** 0.5
+                        if d < best:
+                            best, bp = d, p
+                    if bp is not None and best <= 4.0:
+                        hit = (bp["x_mm"], bp["y_mm"], comp.label,
+                               bp["number"], round(best, 2))
+                    break
+                if hit:
+                    snapped.append({"endpoint": label, "from": [px, py],
+                                    "to": [hit[0], hit[1]], "ref": hit[2],
+                                    "pin": hit[3], "dist_mm": hit[4]})
+                    adj.append((hit[0], hit[1]))
+                else:
+                    adj.append((px, py))
+            x1, y1 = adj[0]
+            x2, y2 = adj[1]
+
+        # Build the list of orthogonal segments.
+        is_diag = abs(x2 - x1) > 1e-6 and abs(y2 - y1) > 1e-6
+        if orthogonal and is_diag:
+            pts = ov.orthogonal_waypoints(x1, y1, x2, y2, comps)
+        else:
+            pts = [(x1, y1), (x2, y2)]
+
+        ids = []
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            line = SchematicLine()
+            line.start = _vec(ax, ay)
+            line.end = _vec(bx, by)
+            line.type = SchematicLineType.SLT_BUS if bus else SchematicLineType.SLT_WIRE
+            created = self._sch().create_items(line)[0]
+            ids.append(str(created.id))
+        return {"ok": True, "ids": ids, "id": ids[0] if ids else None,
+                "segments": len(ids), "waypoints": [[round(a, 3), round(b, 3)] for a, b in pts],
+                "was_diagonal": is_diag, "snapped": snapped}
 
     def add_junction(self, x: float, y: float) -> str:
         """Add a junction at (x, y) mm.
@@ -1049,6 +1357,159 @@ class SchematicBridge:
             "spin_style": int(spin),
         }
 
+    def move_label(self, text: str, x: float = None, y: float = None,
+                   spin: int = None) -> Dict[str, Any]:
+        """Move an existing local/global label and/or change its orientation.
+
+        ``x``/``y`` are absolute schematic mm; omitted axes stay unchanged.
+        ``spin`` is a ``SchematicLabelSpinStyle`` int: 1=LEFT (at 180, text
+        extends left), 2=UP (at 90, vertical text extends up), 3=RIGHT
+        (at 0, extends right), 4=BOTTOM (at 270, vertical extends down).
+        This is the way to un-jam a vertical label sitting on a symbol: flip
+        it from UP to BOTTOM so the glyphs run away from the body.
+        """
+        self._push_undo()
+        sch = self._sch()
+        target = None
+        for it in sch.get_items():
+            if type(it).__name__ not in ("LocalLabel", "GlobalLabel"):
+                continue
+            try:
+                if it.text.value == text:
+                    target = it
+                    break
+            except Exception:
+                pass
+        if target is None:
+            raise ValueError(f"No label named {text!r} found on the sheet")
+        ox = _nm_to_mm(target.position.x)
+        oy = _nm_to_mm(target.position.y)
+        nx = ox if x is None else float(x)
+        ny = oy if y is None else float(y)
+        target.position = _vec(nx, ny)
+        old_spin = None
+        try:
+            old_spin = int(target.spin_style)
+        except Exception:
+            pass
+        if spin is not None:
+            # Protobuf enum field accepts a plain int value directly.
+            target.spin_style = int(spin)
+        try:
+            sch.update_items(target)
+        except (AttributeError, ValueError, NotImplementedError):
+            pass
+        return {"ok": True, "text": text,
+                "x": round(nx, 3), "y": round(ny, 3),
+                "spin_style": int(target.spin_style),
+                "previous": {"x": round(ox, 3), "y": round(oy, 3),
+                             "spin_style": old_spin}}
+
+    def move_symbol(self, reference: str, x: float = None, y: float = None,
+                    degrees: int = None, mirror_x: bool = None,
+                    mirror_y: bool = None,
+                    attach_wires: bool = False) -> Dict[str, Any]:
+        """Move/rotate/mirror a placed symbol, optionally re-attaching wires.
+
+        Any axis/transform left as None is unchanged.  When ``attach_wires``
+        is True, wire endpoints sitting on the symbol's OLD pin positions are
+        snapped to the corresponding NEW pin positions (matched by pin
+        number), preserving connectivity through a move/rotation.
+
+        This fixes the connector case where the symbol was rotated but the
+        wires stayed at the old pin coordinates (leaving pins unconnected).
+        """
+        self._push_undo()
+        sch = self._sch()
+        target = None
+        for s in sch.get_symbols():
+            if s.reference_field.text.value == reference:
+                target = s
+                break
+        if target is None:
+            raise ValueError(f"Symbol {reference!r} not found")
+
+        before = {p["number"]: (p["x_mm"], p["y_mm"])
+                  for p in self.get_pin_positions(reference)["pins"]}
+        old = {"x": round(target.position.x / 1_000_000, 3),
+               "y": round(target.position.y / 1_000_000, 3),
+               "orientation": int(target.proto.transform.orientation),
+               "mirror_x": bool(target.proto.transform.mirror_x),
+               "mirror_y": bool(target.proto.transform.mirror_y)}
+
+        nx = target.position.x / 1_000_000 if x is None else float(x)
+        ny = target.position.y / 1_000_000 if y is None else float(y)
+        target.position = _vec(nx, ny)
+        if degrees is not None:
+            deg = min((0, 90, 180, 270),
+                      key=lambda d: abs((d - int(degrees)) % 360))
+            target.proto.transform.orientation = next(
+                (k for k, v in self._SSO_DEG.items() if v == deg), 0)
+        if mirror_x is not None:
+            target.proto.transform.mirror_x = bool(mirror_x)
+        if mirror_y is not None:
+            target.proto.transform.mirror_y = bool(mirror_y)
+        try:
+            sch.update_items(target)
+        except (AttributeError, ValueError, NotImplementedError):
+            pass
+
+        after = {p["number"]: (p["x_mm"], p["y_mm"])
+                 for p in self.get_pin_positions(reference)["pins"]}
+        moved_wires = 0
+        # NOTE: get_pin_positions is reliable for rotation but NOT for
+        # mirrored symbols (KiCad's mirror changes the electrical anchor in a
+        # way the library-offset transform does not model).  Auto-reattaching
+        # wires on a mirror would place them at WRONG coordinates and silently
+        # disconnect the part.  Refuse and warn instead.
+        mirrored = bool(target.proto.transform.mirror_x or
+                        target.proto.transform.mirror_y)
+        if attach_wires and mirrored:
+            try:
+                sch.update_items(target)
+            except Exception:
+                pass
+            return {"ok": False,
+                    "error": ("attach_wires is unsafe with mirrored symbols: "
+                              "pin->wire coordinate mapping is unreliable. "
+                              "Move the wires manually with "
+                              "sch_move_wire_endpoint, or rotate instead of "
+                              "mirror."),
+                    "pins_after": after, "wires_reattached": 0}
+        if attach_wires:
+            tol = 0.6
+            wires_to_update = []
+            for it in sch.get_items():
+                if (type(it).__name__ != "SchematicLine"
+                        or int(getattr(it, "type", 0)) != int(SchematicLineType.SLT_WIRE)):
+                    continue
+                sx, sy = it.start.x / 1_000_000, it.start.y / 1_000_000
+                ex, ey = it.end.x / 1_000_000, it.end.y / 1_000_000
+                changed = False
+                for num, (ox, oy) in before.items():
+                    npt = after.get(num)
+                    if not npt or npt == (ox, oy):
+                        continue
+                    if abs(sx - ox) <= tol and abs(sy - oy) <= tol:
+                        it.start = _vec(npt[0], npt[1]); changed = True
+                    if abs(ex - ox) <= tol and abs(ey - oy) <= tol:
+                        it.end = _vec(npt[0], npt[1]); changed = True
+                if changed:
+                    wires_to_update.append(it)
+                    moved_wires += 1
+            if wires_to_update:
+                try:
+                    sch.update_items(wires_to_update)
+                except (AttributeError, ValueError, NotImplementedError):
+                    pass
+        return {"ok": True, "reference": reference,
+                "x": round(nx, 3), "y": round(ny, 3),
+                "orientation": int(target.proto.transform.orientation),
+                "mirror_x": bool(target.proto.transform.mirror_x),
+                "mirror_y": bool(target.proto.transform.mirror_y),
+                "pins_before": before, "pins_after": after,
+                "wires_reattached": moved_wires, "previous": old}
+
     def _find_clear_position(self, box, step_mm: float = 2.54,
                              max_try: int = 40) -> Tuple[float, float]:
         """Nudge a text box downward until it no longer overlaps existing text.
@@ -1137,15 +1598,20 @@ class SchematicBridge:
                 kind=kind, label=label, owner=owner,
             ))
 
-        # Labels: KiCad derives angle + justification from spin_style; the
+        # Labels: KiCad derives the ROTATION from spin_style; the
         # text.attributes.angle is NOT authoritative for labels (it is even
-        # read-only).  Without this, vertical (UP/BOTTOM) labels are measured
-        # as horizontal and overlap/crowding checks silently miss them.
-        _label_spin = {
-            SchematicLabelSpinStyle.SLSS_LEFT:   (0.0, 3, 3),   # (at x y 180): text extends left
-            SchematicLabelSpinStyle.SLSS_RIGHT:  (0.0, 1, 3),   # (at x y 0): extends right
-            SchematicLabelSpinStyle.SLSS_UP:     (90.0, 2, 2),  # vertical
-            SchematicLabelSpinStyle.SLSS_BOTTOM: (90.0, 2, 2),  # vertical
+        # read-only).  Justification, however, IS trustworthy on the label's
+        # own text.attributes (e.g. a `justify left bottom` label really has
+        # h_align=1, v_align=3).  Using center/center for vertical labels was
+        # a bug: a `(at x y 90) + justify left bottom` label extends UPWARD
+        # from its anchor ~7mm, but we measured it straddling the anchor, so
+        # a label sitting on top of a resistor looked clear and was missed.
+        # => only override the ANGLE; keep h_align/v_align from attributes.
+        _label_spin_angle = {
+            SchematicLabelSpinStyle.SLSS_LEFT:   0.0,   # at 180 (AABB same as 0)
+            SchematicLabelSpinStyle.SLSS_RIGHT:  0.0,   # at 0
+            SchematicLabelSpinStyle.SLSS_UP:     90.0,  # at 90: vertical, extends up
+            SchematicLabelSpinStyle.SLSS_BOTTOM: 90.0,  # at 270: vertical, extends down
         }
 
         # Free text + labels
@@ -1158,9 +1624,12 @@ class SchematicBridge:
                         spin = int(it.spin_style)
                     except Exception:
                         spin = 0
-                    if spin in _label_spin:
-                        kw["angle_override"], kw["h_align_override"], \
-                            kw["v_align_override"] = _label_spin[spin]
+                    if spin in _label_spin_angle:
+                        # Only the angle is spin-derived; keep the real
+                        # justify from text.attributes so vertical labels
+                        # extending up/down from their anchor are measured
+                        # on the correct side (see bug note above).
+                        kw["angle_override"] = _label_spin_angle[spin]
                 add(getattr(it, "text", None), it.position.x, it.position.y,
                     {"SchematicText": "text", "LocalLabel": "label",
                      "GlobalLabel": "global_label"}[t],
@@ -1188,12 +1657,63 @@ class SchematicBridge:
                     proto_visible=vis)
         return boxes
 
+    def _collect_component_boxes(self) -> List[Any]:
+        """Body AABBs of every ORDINARY component (resistors, caps, diodes,
+        connectors, ICs...), from the symbol definition's graphic shapes.
+
+        Each shape exposes ``.bounding_box()`` (library-local Box2).  We take
+        its 4 corners, apply the same mirror+rotate+translate transform as
+        ``get_pin_positions``, and feed all corners to
+        ``overlap.component_body_box``.  Power symbols (``#`` references) are
+        skipped: those use the fixed ``power_symbol_box`` glyph boxes.
+        """
+        from . import overlap as ov
+        out: List[Any] = []
+        for sym in self._sch().get_symbols():
+            ref = sym.reference_field.text.value
+            if not ref or ref.startswith("#"):
+                continue
+            proto = sym.proto
+            try:
+                lib = f"{proto.lib_id.library_nickname}:{proto.lib_id.entry_name}"
+            except Exception:
+                lib = ""
+            deg = self._SSO_DEG.get(int(proto.transform.orientation), 0)
+            mx = bool(proto.transform.mirror_x)
+            my = bool(proto.transform.mirror_y)
+            sx, sy = sym.position.x / 1_000_000, sym.position.y / 1_000_000
+            rad = math.radians(deg)
+            ca, sa = math.cos(rad), math.sin(rad)
+            corners: List[Tuple[float, float]] = []
+            for ch in sym.definition.items:
+                item = getattr(ch, "item", None)
+                if type(item).__name__ != "SchematicGraphicShape":
+                    continue
+                try:
+                    bb = item.shape.bounding_box()
+                except Exception:
+                    continue
+                x, y = bb.pos.x / 1_000_000, bb.pos.y / 1_000_000
+                w, h = bb.size.x / 1_000_000, bb.size.y / 1_000_000
+                for cx, cy in ((x, y), (x + w, y), (x, y + h), (x + w, y + h)):
+                    if mx:
+                        cx = -cx
+                    if my:
+                        cy = -cy
+                    corners.append((sx + cx * ca - cy * sa,
+                                    sy + cx * sa + cy * ca))
+            box = ov.component_body_box(ref, lib, corners)
+            if box is not None:
+                out.append(box)
+        return out
+
     def check_overlaps(self, min_area: float = 0.05) -> Dict[str, Any]:
         """Detect ALL overlaps on the current schematic in one pass:
           - text vs text (labels, notes, symbol fields)
           - power symbol vs power symbol (e.g. PWR_FLAG on top of +5V)
           - wire crossing a power symbol body (line-over-glyph)
           - visible text on a power symbol body
+          - visible text/label on an ORDINARY component body (R/C/D/J/U...)
 
         ``count == 0`` / ``clean == true`` means the sheet has no overlap —
         draw once, verify once, no manual cleanup needed.
@@ -1224,19 +1744,27 @@ class SchematicBridge:
                               _nm_to_mm(it.end.x), _nm_to_mm(it.end.y)))
         symbol_pairs = ov.symbol_overlaps(symbols, boxes, wires, min_area=min_area)
 
+        # Ordinary component bodies (R/C/D/J/U...) — labels and foreign
+        # fields sitting on them were invisible to every check above.
+        components = self._collect_component_boxes()
+        comp_pairs = ov.text_on_components(components, boxes,
+                                           min_area=min_area)
+
         # "Crowding" = text that is visually jammed but whose AABBs do not
         # strictly intersect (e.g. one axis overlaps by ~0.2 mm while the
         # other is still ~2 mm apart).  Pure overlap_pairs() misses these;
         # this is the D3/FLG10, R5/MCU_HOLD, D6/MCU_KEY class of defect.
         crowd = ov.crowding_pairs(boxes)
 
-        all_overlaps = list(pairs) + list(symbol_pairs)
+        all_overlaps = list(pairs) + list(symbol_pairs) + list(comp_pairs)
         return {
             "text_items": len(boxes),
             "power_symbols": len(symbols),
+            "components": len(components),
             "wires": len(wires),
             "text_overlaps": len(pairs),
             "symbol_overlaps": len(symbol_pairs),
+            "component_overlaps": len(comp_pairs),
             "count": len(all_overlaps),
             "overlaps": all_overlaps,
             "crowding_count": len(crowd),

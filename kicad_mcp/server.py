@@ -350,15 +350,117 @@ def sch_get_symbols() -> str:
 
 
 @mcp.tool()
-def sch_add_wire(x1: float, y1: float, x2: float, y2: float, bus: bool = False) -> str:
+def sch_add_wire(x1: float, y1: float, x2: float, y2: float,
+                 bus: bool = False, snap_to_pins: bool = True,
+                 orthogonal: bool = True) -> str:
     """Add a wire (or bus) segment between two points in mm.
 
     Endpoints must exactly coincide with pin endpoints / other wires to
     establish connectivity. Use the 1.27 mm grid.
+
+    ``snap_to_pins`` (default True) auto-snaps an endpoint that would land
+    inside a symbol body (but on no pin) to the nearest real pin — prevents
+    the "wire drawn into the component glyph" defect (e.g. a wire ending at
+    an LED triangle centre instead of its A/K pin).
+
+    ``orthogonal`` (default True) splits a diagonal wire into horizontal /
+    vertical segments routed around component bodies — prevents slanted wires.
+    The response includes ``waypoints``, ``was_diagonal`` and ``snapped``.
     """
     try:
-        wid = _get_bridge().add_wire(x1, y1, x2, y2, bus)
-        return _ok({"ok": True, "id": wid})
+        result = _get_bridge().add_wire(x1, y1, x2, y2, bus,
+                                        snap_to_pins, orthogonal)
+        return _ok(result)
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_check_wiring() -> str:
+    """Detect wiring defects overlap checks miss, BEFORE they happen again:
+      - a wire endpoint ending inside a component body but on no pin
+        (e.g. a wire drawn into an LED triangle instead of its A/K pin);
+      - a connector whose pins face into the wire so the wire crosses its body.
+    Returns ``count``/``clean`` plus each issue's nearest pin and a fix hint.
+    """
+    try:
+        return _ok(_get_bridge().check_wiring())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_fix_wire_endpoints() -> str:
+    """Snap all wire endpoints that sit inside a component body (on no pin)
+    onto the nearest real pin.  Legitimate pin connections are never touched.
+    """
+    try:
+        return _ok(_get_bridge().fix_wire_endpoints())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_move_symbol(reference: str, x: float = None, y: float = None,
+                    degrees: int = None, mirror_x: bool = None,
+                    mirror_y: bool = None, attach_wires: bool = False) -> str:
+    """Move/rotate/mirror a placed symbol; omit any argument to keep it.
+
+    ``degrees`` snaps to 0/90/180/270.  ``mirror_x``/``mirror_y`` flip the
+    symbol.  With ``attach_wires=True``, wires on the symbol's old pin
+    positions follow the pins to their new positions (matched by pin number),
+    so a rotated connector stays connected.  Use this instead of a bare
+    rotation when fixing a backwards connector.
+    """
+    try:
+        return _ok(_get_bridge().move_symbol(
+            reference, x, y, degrees, mirror_x, mirror_y, attach_wires))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_fix_diagonal_wires() -> str:
+    """Replace all diagonal (slanted) wires with orthogonal L/dogleg routes.
+
+    Endpoints stay put so connectivity is preserved; waypoints are chosen to
+    avoid crossing component bodies.  Run this after any freehand wiring.
+    """
+    try:
+        return _ok(_get_bridge().fix_diagonal_wires())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_move_wire_endpoint(old_x: float, old_y: float,
+                           new_x: float, new_y: float,
+                           tol: float = 0.1) -> str:
+    """Move wire endpoints at (old_x,old_y) to (new_x,new_y), mm.
+
+    Reroute a wire that landed inside a symbol body onto a real pin, e.g.
+    move a wire's end from an LED triangle centre to its A pin.  All wire
+    endpoints at the old spot move together, so junctions stay connected.
+    """
+    try:
+        return _ok(_get_bridge().move_wire_endpoint(old_x, old_y,
+                                                    new_x, new_y, tol))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_rotate_symbol(reference: str, degrees: int = 180,
+                      attach_wires: bool = True) -> str:
+    """Rotate a placed symbol by degrees (snapped to 0/90/180/270).
+
+    Fixes a "connector drawn backwards": pins face into the wire and the wire
+    crosses the symbol body.  With ``attach_wires`` (default) any wires on the
+    old pin positions follow the pins to their rotated positions, so
+    connectivity is preserved.
+    """
+    try:
+        return _ok(_get_bridge().rotate_symbol(reference, degrees, attach_wires))
     except Exception as e:
         return _err(e)
 
@@ -402,6 +504,23 @@ def sch_fix_label(text: str, snap: bool = True) -> str:
     """
     try:
         return _ok({"ok": True, **_get_bridge().fix_label(text, snap)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_move_label(text: str, x: float = None, y: float = None,
+                   spin: int = None) -> str:
+    """Move an existing local/global label and/or change its orientation.
+
+    x/y are absolute schematic mm (omit an axis to leave it unchanged).
+    spin: 1=LEFT (horizontal, text left of anchor), 2=UP (vertical, text
+    extends up), 3=RIGHT (horizontal, right of anchor), 4=BOTTOM (vertical,
+    text extends down).  Use spin=4 to lift a vertical label off a symbol it
+    is sitting on (text runs downward away from the part).
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().move_label(text, x, y, spin)})
     except Exception as e:
         return _err(e)
 

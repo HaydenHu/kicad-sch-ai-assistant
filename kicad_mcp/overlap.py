@@ -80,6 +80,271 @@ def power_symbol_box(lib_id: str, x_mm: float, y_mm: float,
                      origin_x=x_mm, origin_y=y_mm)
 
 
+def component_body_box(reference: str, lib_id: str,
+                       corners: List[Tuple[float, float]]) -> Optional[SymbolBox]:
+    """Build a SymbolBox for ANY placed component from its graphic corners.
+
+    ``corners`` are the symbol definition's graphic-shape bounding-box
+    corners, already rotated/mirrored/translated into absolute schematic mm
+    by the caller.  Unlike ``power_symbol_box`` (fixed glyph sizes), this
+    covers ordinary parts — resistors, capacitors, diodes, connectors —
+    whose bodies labels/fields were previously free to overlap undetected.
+    """
+    if not corners:
+        return None
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    cx = (min(xs) + max(xs)) / 2.0
+    cy = (min(ys) + max(ys)) / 2.0
+    return SymbolBox(label=reference, lib_id=lib_id,
+                     x=cx, y=cy, w=max(xs) - min(xs), h=max(ys) - min(ys))
+
+
+def text_on_components(components: List[SymbolBox],
+                       text_boxes: List[TextBox],
+                       min_area: float = 0.05,
+                       margin: float = 0.15) -> List[dict]:
+    """Detect visible text/labels sitting on an ORDINARY component body.
+
+    A field belonging to the component itself (``owner == reference``) is
+    excluded: KiCad places ref/value next to the part by design.  Every other
+    text item — a net label, a power symbol's value, or another part's field
+    — overlapping the body is a real defect (e.g. MCU_HOLD across R5, a
+    PWR_FLAG's value across a capacitor).  ``margin`` shrinks the body so
+    text merely touching the outline is not flagged.
+    """
+    out: List[dict] = []
+    for comp in components:
+        cl, ct, cr, cb = comp.aabb()
+        cl += margin; cr -= margin; ct += margin; cb -= margin
+        if cl >= cr or ct >= cb:
+            continue
+        for tb in text_boxes:
+            if tb.owner and tb.owner == comp.label:
+                continue  # the part's own ref/value/footprint
+            tl, tt, tr, tb_ = tb.aabb()
+            ow = min(cr, tr) - max(cl, tl)
+            oh = min(cb, tb_) - max(ct, tt)
+            if ow > 0 and oh > 0 and ow * oh > min_area:
+                out.append({
+                    "type": "text_on_component",
+                    "a": _box_aabb_dict("a", tb),
+                    "b": _box_aabb_dict("b", comp),
+                    "area_mm2": round(ow * oh, 3),
+                    "hint": (f"{tb.label!r} sits on component {comp.label} body; "
+                             "move the text/label or flip its direction"),
+                })
+    return out
+
+
+def diagonal_wires(
+    wires: List[Tuple[float, float, float, float]],
+    tol: float = 0.01,
+) -> List[dict]:
+    """Flag non-orthogonal (diagonal) wire segments.
+
+    KiCad schematics use only horizontal/vertical wires; diagonals look
+    sloppy and are hard to route around symbols.  A wire is diagonal when
+    both its x and y extents exceed ``tol``.
+    """
+    out: List[dict] = []
+    for (x1, y1, x2, y2) in wires:
+        if abs(x2 - x1) > tol and abs(y2 - y1) > tol:
+            out.append({
+                "type": "diagonal_wire",
+                "a": {"kind": "wire", "label":
+                      f"({x1:.2f},{y1:.2f})-({x2:.2f},{y2:.2f})"},
+                "b": {"kind": "wire", "label": ""},
+                "area_mm2": 0.0,
+                "hint": ("Wire is diagonal; split into horizontal + vertical "
+                         "segments (L-shape) routed around component bodies"),
+            })
+    return out
+
+
+def orthogonal_waypoints(
+    x1: float, y1: float, x2: float, y2: float,
+    components: List[SymbolBox],
+) -> List[Tuple[float, float]]:
+    """Return waypoints for an orthogonal (Manhattan) route between two points.
+
+    Tries: direct L (2 candidates), then a 3-segment dogleg offset outward.
+    Each candidate is scored by how many component bodies any segment crosses
+    or has a vertex inside; the cleanest route wins.  The first and last
+    waypoint are always the exact endpoints.
+    """
+    ends = [(x1, y1), (x2, y2)]
+
+    def seg_hits_body(ax, ay, bx, by, comp):
+        cl, ct, cr, cb = comp.aabb()
+        cl += 0.1; cr -= 0.1; ct += 0.1; cb -= 0.1
+        if cl >= cr or ct >= cb:
+            return False
+        if segment_intersects_box(ax, ay, bx, by, comp, margin=0.2):
+            return True
+        for px, py in ((ax, ay), (bx, by)):
+            if cl < px < cr and ct < py < cb:
+                return True
+        return False
+
+    def score(pts):
+        s = 0
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            for comp in components:
+                if seg_hits_body(ax, ay, bx, by, comp):
+                    s += 1
+        return s
+
+    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    candidates = [
+        [ends[0], (x2, y1), ends[1]],            # H then V
+        [ends[0], (x1, y2), ends[1]],            # V then H
+        [ends[0], (mx, y1), (mx, y2), ends[1]],  # mid-H, mid-V
+        [ends[0], (x1, my), (x2, my), ends[1]],  # mid-V, mid-H
+    ]
+    best = min(candidates, key=score)
+    # collapse consecutive duplicate points
+    cleaned = [best[0]]
+    for p in best[1:]:
+        if abs(p[0] - cleaned[-1][0]) > 1e-6 or abs(p[1] - cleaned[-1][1]) > 1e-6:
+            cleaned.append(p)
+    return cleaned
+
+
+def wire_endpoints_in_body(
+    components: List[SymbolBox],
+    pins_by_ref: dict,
+    wires: List[Tuple[float, float, float, float]],
+    tol_pin: float = 0.6,
+    margin: float = 0.15,
+) -> List[dict]:
+    """Detect wire endpoints that terminate INSIDE a component body but are
+    NOT on any of that component's pins — the "wire jammed into the symbol"
+    defect (e.g. D5: a vertical wire from VOUT ends at the LED triangle's
+    centre, x between A and K, on neither pin).
+
+    A wire endpoint exactly on a real pin is fine (that is how wires attach).
+    An endpoint inside the body outline but away from every pin is a wiring
+    mistake: it looks like the wire pierces the glyph and may be dangling.
+
+    ``pins_by_ref`` maps reference -> list of ``{'number','name','x_mm','y_mm'}``
+    absolute pin coords (from ``get_pin_positions``).
+    """
+    out: List[dict] = []
+    for (x1, y1, x2, y2) in wires:
+        endpoints = ((x1, y1), (x2, y2))
+        for ex, ey in endpoints:
+            for comp in components:
+                cl, ct, cr, cb = comp.aabb()
+                cl += margin; cr -= margin; ct += margin; cb -= margin
+                if not (cl < ex < cr and ct < ey < cb):
+                    continue
+                # is this endpoint on ANY pin of this component?
+                pins = pins_by_ref.get(comp.label, [])
+                nearest = None
+                best = float("inf")
+                for p in pins:
+                    d = ((p["x_mm"] - ex) ** 2 + (p["y_mm"] - ey) ** 2) ** 0.5
+                    if d < best:
+                        best = d
+                        nearest = p
+                if best <= tol_pin:
+                    continue  # endpoint is a legit pin connection
+                out.append({
+                    "type": "wire_endpoint_in_body",
+                    "reference": comp.label,
+                    "a": {"kind": "wire", "label":
+                          f"({x1:.2f},{y1:.2f})-({x2:.2f},{y2:.2f})"},
+                    "b": _box_aabb_dict("b", comp),
+                    "endpoint": [round(ex, 2), round(ey, 2)],
+                    "nearest_pin": (None if nearest is None else
+                                    {"number": nearest["number"],
+                                     "x_mm": nearest["x_mm"],
+                                     "y_mm": nearest["y_mm"]}),
+                    "distance_mm": round(best, 2),
+                    "area_mm2": 0.0,
+                    "hint": (f"Wire endpoint ({ex:.2f},{ey:.2f}) is inside "
+                             f"{comp.label} body but on no pin; snap it to a "
+                             "real pin or reroute the wire around the symbol"),
+                })
+    return out
+
+
+def connector_orientation_issues(
+    components: List[SymbolBox],
+    pins_by_ref: dict,
+    wires: List[Tuple[float, float, float, float]],
+    min_cross_mm: float = 1.0,
+) -> List[dict]:
+    """Detect connectors whose pins face INTO the wire, so the wire crosses
+    the symbol body — the "connector drawn backwards" defect (e.g. J2: pins
+    on the left, but the cable wire runs right through the body to the right).
+
+    ``components`` are ordinary component bodies; ``pins_by_ref`` maps
+    ``reference -> [{'number','x_mm','y_mm'}, ...]`` (absolute coords, from
+    ``get_pin_positions``); ``wires`` are ``(x1,y1,x2,y2)`` in mm.
+
+    For each connector (reference starting with J/P, or ``Connector_*`` lib),
+    a wire that starts AT a pin and then continues THROUGH the body to exit
+    the opposite side is a orientation error: the symbol should be rotated
+    180 deg so the pins face the incoming wire.  We report the wire, the pin
+    it attaches to, the body, and a suggested rotation.
+    """
+    out: List[dict] = []
+    for comp in components:
+        ref = comp.label
+        lib = (comp.lib_id or "").lower()
+        if not (ref.startswith(("J", "P")) or "connector" in lib):
+            continue
+        pins = pins_by_ref.get(ref, [])
+        if not pins:
+            continue
+        cl, ct, cr, cb = comp.aabb()
+        for (x1, y1, x2, y2) in wires:
+            for pin in pins:
+                px, py = pin["x_mm"], pin["y_mm"]
+                # wire endpoint must be at this pin
+                d1 = ((x1 - px) ** 2 + (y1 - py) ** 2) ** 0.5
+                d2 = ((x2 - px) ** 2 + (y2 - py) ** 2) ** 0.5
+                if min(d1, d2) > 0.6:
+                    continue
+                # other end of the wire
+                ox, oy = (x2, y2) if d1 <= d2 else (x1, y1)
+                # does the wire travel from the pin INTO/across the body?
+                # pin should be on/near a body edge; if the far end is deep
+                # inside or beyond the opposite edge, it is crossing.
+                inside = (min(cl, cr) + min_cross_mm <= ox <= max(cl, cr) - min_cross_mm
+                          and min(ct, cb) + min_cross_mm <= oy <= max(ct, cb) - min_cross_mm)
+                # also detect the wire passing fully THROUGH: pin on one side,
+                # far end outside the opposite side
+                pin_left = px < (cl + cr) / 2
+                far_right = ox > (cl + cr) / 2
+                through = pin_left and far_right and abs(oy - py) < 1.0
+                if inside or through:
+                    out.append({
+                        "type": "connector_backwards",
+                        "reference": ref,
+                        "lib_id": comp.lib_id,
+                        "pin": pin["number"],
+                        "a": _box_aabb_dict("a", comp),
+                        "b": {"kind": "wire", "label":
+                              f"({x1:.2f},{y1:.2f})-({x2:.2f},{y2:.2f})"},
+                        "area_mm2": 0.0,
+                        "hint": (f"{ref} pins face into the wire; the wire crosses "
+                                 "the symbol body. This is a VISUAL-only warning "
+                                 "when the pins are already connected (check "
+                                 "sch_get_netlist first). Re-orienting a connector "
+                                 "that is already wired is risky: rotation moves "
+                                 "pins (use sch_rotate_symbol with attach_wires), "
+                                 "but MIRRORING breaks KiCad's pin->wire mapping — "
+                                 "prefer leaving an electrically-correct connector "
+                                 "as-is over disconnecting it."),
+                        "suggested_rotation": 180,
+                    })
+                    break  # one report per connector is enough
+    return out
+
+
 def segment_intersects_box(x1: float, y1: float, x2: float, y2: float,
                            box: SymbolBox, margin: float = 0.0) -> bool:
     """True if segment (x1,y1)-(x2,y2) crosses the box interior.
