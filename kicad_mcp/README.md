@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 42 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 44 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -63,7 +63,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 }
 ```
 
-## 工具列表（42 个）
+## 工具列表（44 个）
 
 诊断/库：`kicad_status`、`list_symbol_libraries`、`search_symbols`、`get_symbol_pins`
 
@@ -91,6 +91,33 @@ set_symbol_field("Q1", "val", x=91.44, y=63.5, angle=90, auto_place=False)
 ```
 
 改完调用 `save_schematic()` 持久化。网络标签（VOUT/VBAT）必须贴在导线上，移动时只能沿同一条导线平移。
+
+## 重叠检测（画完即验，一步到位）
+
+绘图后调用 `check_overlaps()` 一次即可拿到全图重叠报告，`clean=true` 表示零重叠、无需事后手工修补。检测覆盖 4 类：
+
+| 类型 | 说明 |
+|---|---|
+| 文字 vs 文字 | 说明文字、网络标签、符号编号/数值互相压住 |
+| 电源符号 vs 电源符号 | 如 PWR_FLAG 压在 +5V 正上方（同轴堆叠） |
+| 导线穿过电源符号 | 连线视觉上穿过符号本体 |
+| 文字压在电源符号上 | 标注与电源符号重叠 |
+
+```python
+# 画完一批后立即检测
+r = check_overlaps()
+# r = {clean: bool, count: int, text_overlaps: n, symbol_overlaps: n,
+#      overlaps: [{type, a, b, area_mm2, hint?}, ...]}
+
+# 放置时就避让（推荐）——电源符号不再同轴堆叠
+place_symbol("power:PWR_FLAG", x, y, avoid_overlap=True)
+add_text("说明", x, y, avoid_overlap=True)   # 文字自动下移到空位
+
+# 兜底自动修复自由文字/标签重叠（符号字段不动，用 set_symbol_field 单独调）
+auto_fix_overlaps()
+```
+
+关键点：隐藏字段（footprint/datasheet/电源符号的 Reference）不计入检测；KiCad 10.99 字段的 `text.attributes.visible` 恒为 True，真正的可见性在 `field.proto.visible`。
 
 ## 封装分配（通过 IPC API）
 
@@ -185,7 +212,7 @@ kicad-cli sch erc <生成的 .kicad_sch>
 python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
 kicad-cli pcb drc <生成的 .kicad_pcb>
 
-# 3. MCP 协议端到端（42 工具：原理图 + PCB）
+# 3. MCP 协议端到端（44 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Make the vendored kipy importable regardless of how this package is loaded.
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,6 +64,11 @@ def _mm(value: float) -> int:
 
 def _vec(x_mm: float, y_mm: float) -> Vector2:
     return Vector2.from_xy(_mm(x_mm), _mm(y_mm))
+
+
+def _nm_to_mm(value) -> float:
+    """Convert KiCad nanometres to millimetres."""
+    return value / 1_000_000.0
 
 
 class IpcUnavailable(RuntimeError):
@@ -384,15 +389,48 @@ class SchematicBridge:
         value: Optional[str] = None,
         rotation: int = 0,
         footprint: Optional[str] = None,
+        avoid_overlap: bool = False,
     ) -> Dict[str, Any]:
         """Place a symbol from a library. rotation in {0,90,180,270}.
 
         ``footprint`` is an optional full lib_id such as
         ``Resistor_SMD:R_0603_1608Metric`` and is written into the symbol's
         Footprint field in the same IPC update.
+
+        ``avoid_overlap=True`` auto-shifts a power symbol sideways if it would
+        be stacked on another power symbol at the same x (the PWR_FLAG-on-supply
+        defect), so the first draw is already overlap-free.
         """
         self._ensure_libs()
         sch = self._sch()
+        if avoid_overlap:
+            from . import overlap as ov
+            probe = ov.power_symbol_box(lib_id, x_mm, y_mm, label="probe")
+            if probe is not None:
+                # Collect existing power symbol origins to avoid stacking on.
+                existing = []
+                for ex in sch.get_symbols():
+                    try:
+                        elib = str(ex.definition.id)
+                    except Exception:
+                        continue
+                    eb = ov.power_symbol_box(elib, _nm_to_mm(ex.position.x),
+                                             _nm_to_mm(ex.position.y))
+                    if eb is not None:
+                        existing.append(eb)
+                # Shift right in grid steps until the new power symbol is no
+                # longer stacked on the same x as an existing one.  This is
+                # the exact PWR_FLAG-on-+5V defect; other overlaps are caught
+                # by check_overlaps() after drawing.
+                for _ in range(20):
+                    clash = any(
+                        abs(x_mm - e.origin_x) <= 3.0
+                        and abs(y_mm - e.origin_y) <= 12.0
+                        for e in existing
+                    )
+                    if not clash:
+                        break
+                    x_mm += 2.54
         orient = {
             0: SchematicSymbolOrientation.SSO_0,
             90: SchematicSymbolOrientation.SSO_90,
@@ -645,7 +683,39 @@ class SchematicBridge:
         created = self._sch().create_items(lbl)[0]
         return str(created.id)
 
-    def add_text(self, text: str, x: float, y: float, size_mm: float = 1.27) -> str:
+    def _find_clear_position(self, box, step_mm: float = 2.54,
+                             max_try: int = 40) -> Tuple[float, float]:
+        """Nudge a text box downward until it no longer overlaps existing text.
+
+        Keeps the requested x; only y changes, stepping down one grid at a
+        time.  Returns the adjusted centre (x, y) in mm.
+        """
+        from . import overlap as ov
+
+        existing = self._collect_textboxes()
+        cx, cy = box.x, box.y
+        for _ in range(max_try):
+            cand = ov.TextBox(kind=box.kind, label=box.label, x=cx, y=cy,
+                              w=box.w, h=box.h, angle=box.angle, owner=box.owner)
+            hit = any(ov.overlap_area(cand, e) > 0.05 for e in existing)
+            if not hit:
+                break
+            cy += step_mm
+        return cx, cy
+
+    def add_text(self, text: str, x: float, y: float, size_mm: float = 1.27,
+                 avoid_overlap: bool = False) -> str:
+        """Add free graphic text at (x, y) mm.
+
+        With ``avoid_overlap=True``, automatically shift the text downward to
+        the nearest clear grid position so the first draw is already clean.
+        """
+        if avoid_overlap:
+            from . import overlap as ov
+            box = ov.make_textbox(text, x, y, size_mm,
+                                  h_align=1, v_align=2, kind="text", label=text)
+            nx, ny = self._find_clear_position(box)
+            x, y = nx, ny
         t = SchematicText()
         t.value = text
         t.position = _vec(x, y)
@@ -658,6 +728,170 @@ class SchematicBridge:
         nc = NoConnectMarker()
         nc.position = _vec(x, y)
         return str(self._sch().create_items(nc)[0].id)
+
+    # ------------------------------------------------------------------ overlap
+    def _collect_textboxes(self) -> List[Any]:
+        """Collect every visible text item on the sheet as overlap.TextBox."""
+        from . import overlap as ov
+
+        boxes: List[Any] = []
+        sch = self._sch()
+
+        def add(tx, x, y, kind, label, owner="", proto_visible=None):
+            if tx is None:
+                return
+            try:
+                value = tx.value
+            except Exception:
+                return
+            if not value:
+                return
+            at = tx.attributes
+            # Field text.attributes.visible is deprecated (always True in
+            # KiCad 10.99); the field's own proto.visible is the real flag.
+            if proto_visible is False:
+                return
+            if proto_visible is None and not getattr(at, "visible", True):
+                return
+            boxes.append(ov.make_textbox(
+                text=value,
+                x_mm=_nm_to_mm(x), y_mm=_nm_to_mm(y),
+                size_mm=_nm_to_mm(getattr(at.size, "x", _mm(1.27))),
+                h_align=int(getattr(at, "horizontal_alignment", 2)),
+                v_align=int(getattr(at, "vertical_alignment", 2)),
+                angle=float(getattr(getattr(at, "angle", None), "value", 0) or 0),
+                kind=kind, label=label, owner=owner,
+            ))
+
+        # Free text + labels
+        for it in sch.get_items():
+            t = type(it).__name__
+            if t in ("SchematicText", "LocalLabel", "GlobalLabel"):
+                add(getattr(it, "text", None), it.position.x, it.position.y,
+                    {"SchematicText": "text", "LocalLabel": "label",
+                     "GlobalLabel": "global_label"}[t],
+                    getattr(it.text, "value", "") if hasattr(it, "text") else "")
+
+        # Symbol fields (reference / value / footprint)
+        for sym in sch.get_symbols():
+            try:
+                ref = sym.reference_field.text.value
+            except Exception:
+                ref = "?"
+            for fname in ("reference_field", "value_field", "footprint_field"):
+                fld = getattr(sym, fname, None)
+                if fld is None:
+                    continue
+                # Real visibility flag lives on the field proto.
+                try:
+                    vis = bool(fld.proto.visible)
+                except Exception:
+                    vis = None
+                add(getattr(fld, "text", None),
+                    fld.text.position.x, fld.text.position.y,
+                    "field", f"{ref}.{fname.split('_')[0]}", owner=ref,
+                    proto_visible=vis)
+        return boxes
+
+    def check_overlaps(self, min_area: float = 0.05) -> Dict[str, Any]:
+        """Detect ALL overlaps on the current schematic in one pass:
+          - text vs text (labels, notes, symbol fields)
+          - power symbol vs power symbol (e.g. PWR_FLAG on top of +5V)
+          - wire crossing a power symbol body (line-over-glyph)
+          - visible text on a power symbol body
+
+        ``count == 0`` / ``clean == true`` means the sheet has no overlap —
+        draw once, verify once, no manual cleanup needed.
+        """
+        from . import overlap as ov
+
+        sch = self._sch()
+        boxes = self._collect_textboxes()
+        pairs = ov.overlap_pairs(boxes, min_area=min_area)
+
+        # Collect power-symbol bodies and wire segments.
+        symbols: List[Any] = []
+        for sym in sch.get_symbols():
+            try:
+                lib = str(sym.definition.id)
+            except Exception:
+                continue
+            ref = sym.reference_field.text.value
+            box = ov.power_symbol_box(lib, _nm_to_mm(sym.position.x),
+                                      _nm_to_mm(sym.position.y),
+                                      label=f"{ref}({lib})")
+            if box is not None:
+                symbols.append(box)
+        wires: List[Tuple[float, float, float, float]] = []
+        for it in sch.get_items():
+            if type(it).__name__ == "SchematicLine":
+                wires.append((_nm_to_mm(it.start.x), _nm_to_mm(it.start.y),
+                              _nm_to_mm(it.end.x), _nm_to_mm(it.end.y)))
+        symbol_pairs = ov.symbol_overlaps(symbols, boxes, wires, min_area=min_area)
+
+        all_overlaps = list(pairs) + list(symbol_pairs)
+        return {
+            "text_items": len(boxes),
+            "power_symbols": len(symbols),
+            "wires": len(wires),
+            "text_overlaps": len(pairs),
+            "symbol_overlaps": len(symbol_pairs),
+            "count": len(all_overlaps),
+            "overlaps": all_overlaps,
+            "clean": len(all_overlaps) == 0,
+        }
+
+    def auto_fix_overlaps(self, step_mm: float = 2.54, max_iter: int = 12) -> Dict[str, Any]:
+        """Auto-resolve text overlaps by nudging the lower item downward.
+
+        Only *free text* (SchematicText) and labels are moved — symbol fields
+        are left alone because moving them can break part identification.  For
+        fields, use ``set_symbol_field`` explicitly.  Returns the number of
+        moves and the remaining overlap count.
+        """
+        from . import overlap as ov
+
+        sch = self._sch()
+        movable = {}  # id(box-target) -> (item, kind)
+        for it in sch.get_items():
+            if type(it).__name__ in ("SchematicText", "LocalLabel", "GlobalLabel"):
+                movable[id(it)] = it
+
+        moved = 0
+        for _ in range(max_iter):
+            boxes = self._collect_textboxes()
+            pairs = ov.overlap_pairs(boxes, min_area=0.05)
+            if not pairs:
+                break
+            # Try to move the lower-priority of the pair (free text > label).
+            progress = False
+            for p in pairs:
+                a_lbl, b_lbl = p["a"]["label"], p["b"]["label"]
+                target = None
+                for it in movable.values():
+                    val = getattr(getattr(it, "text", None), "value", "")
+                    if val == b_lbl or val == a_lbl:
+                        target = it
+                        break
+                if target is None:
+                    continue
+                # Nudge downward by one grid step.
+                pos = target.position
+                target.position = _vec(_nm_to_mm(pos.x), _nm_to_mm(pos.y) + step_mm)
+                try:
+                    sch.update_items(target)
+                except Exception:
+                    continue
+                moved += 1
+                progress = True
+                break
+            if not progress:
+                break
+            time.sleep(0.15)  # let GUI repaint so the user sees the fix
+
+        remaining = self.check_overlaps()["count"]
+        return {"moves": moved, "remaining_overlaps": remaining,
+                "clean": remaining == 0}
 
     # ------------------------------------------------------------------ output
     def netlist(self) -> Dict[str, Any]:

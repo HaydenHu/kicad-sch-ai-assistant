@@ -214,6 +214,7 @@ def place_symbol(
     value: str = "",
     rotation: int = 0,
     footprint: str = "",
+    avoid_overlap: bool = False,
 ) -> str:
     """Place a symbol from a library at (x, y) millimetres.
 
@@ -224,13 +225,15 @@ def place_symbol(
         value: Optional value, e.g. '10k', 'BC547'.
         rotation: 0/90/180/270 degrees.
         footprint: Optional footprint lib_id, e.g. 'Resistor_SMD:R_0603_1608Metric'.
+        avoid_overlap: Auto-shift power symbols sideways if they would stack on
+            another power symbol (prevents PWR_FLAG-on-supply overlap).
     Returns: placed symbol info including pin numbers/names and their absolute
     positions (when available), useful for planning wires.
     """
     try:
         r = _get_bridge().place_symbol(
             lib_id, x, y, reference or None, value or None, rotation,
-            footprint or None,
+            footprint or None, avoid_overlap,
         )
         r["ok"] = True
         return _ok(r)
@@ -381,11 +384,43 @@ def add_label(text: str, x: float, y: float, rotation: int = 0) -> str:
 
 
 @mcp.tool()
-def add_text(text: str, x: float, y: float, size: float = 1.27) -> str:
-    """Add free graphic text (a note/title) at (x, y) mm."""
+def add_text(text: str, x: float, y: float, size: float = 1.27,
+             avoid_overlap: bool = False) -> str:
+    """Add free graphic text (a note/title) at (x, y) mm.
+
+    Set avoid_overlap=True to auto-shift downward to a clear spot, so the
+    first draw has no text overlap (no manual cleanup needed).
+    """
     try:
-        tid = _get_bridge().add_text(text, x, y, size)
+        tid = _get_bridge().add_text(text, x, y, size, avoid_overlap)
         return _ok({"ok": True, "id": tid})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def check_overlaps(min_area: float = 0.05) -> str:
+    """Detect overlapping text/labels/symbol-fields on the current schematic.
+
+    Call this right after drawing: count==0 / clean==true means the sheet has
+    no text overlaps.  Returns every overlapping pair with positions and area.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().check_overlaps(min_area)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def auto_fix_overlaps(step_mm: float = 2.54, max_iter: int = 12) -> str:
+    """Auto-resolve text overlaps by nudging overlapping notes/labels down.
+
+    Only free text and net labels are moved (symbol fields are left alone).
+    Prefer drawing with correct positions; use this as a final safety net.
+    """
+    try:
+        return _ok({"ok": True,
+                    **_get_bridge().auto_fix_overlaps(step_mm, max_iter)})
     except Exception as e:
         return _err(e)
 
