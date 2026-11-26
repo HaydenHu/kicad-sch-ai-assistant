@@ -487,6 +487,27 @@ def sch_auto_fix_overlaps(step_mm: float = 2.54, max_iter: int = 12) -> str:
 
 
 @mcp.tool()
+def sch_auto_layout_fields(
+    gap_x: float = 2.0,
+    gap_y: float = 2.0,
+    step_mm: float = 2.54,
+    max_iter: int = 20,
+) -> str:
+    """Separate field/label text that is visually crowded but not overlapping.
+
+    Catches the case ``sch_check_overlaps`` used to miss: a value field sitting
+    ~2 mm from a neighbouring label or field (e.g. D3/FLG10, R5/MCU_HOLD).
+    Moves VALUE fields (not references, not wire-snapped labels) in grid steps
+    along the tighter axis and re-checks each time.  Returns moves + clean.
+    """
+    try:
+        return _ok({"ok": True, **_get_bridge().auto_layout_crowded_fields(
+            gap_x, gap_y, step_mm, max_iter)})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
 def sch_add_no_connect(x: float, y: float) -> str:
     """Add a no-connect (X) marker at (x, y) mm."""
     try:

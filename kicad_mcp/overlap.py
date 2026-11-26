@@ -273,6 +273,54 @@ def overlap_pairs(boxes: List[TextBox], min_area: float = 0.05) -> List[dict]:
     return out
 
 
+def crowding_pairs(boxes: List[TextBox],
+                   gap_x: float = 2.0,
+                   gap_y: float = 2.0) -> List[dict]:
+    """Find text items that sit too close ("visually jammed") but do not
+    strictly overlap — the case plain AABB intersection misses.
+
+    A pair is crowded when the horizontal gap AND the vertical gap between
+    their boxes are both below ``gap_x``/``gap_y``.  A negative gap means the
+    boxes overlap on that axis (included on purpose: the D3/FLG10 and
+    R5/MCU_HOLD defects had one axis overlapping by ~0.25 mm while the other
+    axis was still ~2 mm apart, so pure area-intersection reported nothing).
+
+    Normal same-symbol reference/value pairs are excluded: KiCad deliberately
+    stacks them 2.54 mm apart (≈1.02 mm box gap), which is not a defect.  Any
+    two boxes sharing a non-empty ``owner`` are skipped for the same reason.
+
+    Returns pairs sorted by how tight they are (smallest combined gap first),
+    each with an ``axis_hint`` suggesting which way to separate them.
+    """
+    out: List[dict] = []
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            a, b = boxes[i], boxes[j]
+            # Same-symbol fields (ref/value/footprint) are intentionally close.
+            if a.owner and a.owner == b.owner:
+                continue
+            al, at, ar, ab = a.aabb()
+            bl, bt, br, bb = b.aabb()
+            gx = max(bl - ar, al - br)   # negative => x overlap
+            gy = max(bt - ab, at - bb)   # negative => y overlap
+            # Negative gap (one axis overlapping) is included on purpose:
+            # the real D3/FLG10 and R5/MCU_HOLD defects overlapped ~0.25 mm
+            # on one axis while staying ~2 mm apart on the other, so a pure
+            # area-based test saw no intersection and reported clean.
+            if gx < gap_x and gy < gap_y:
+                # Hint: separate along whichever axis is tighter.
+                axis = "y" if gy <= gx else "x"
+                out.append({
+                    "a": _box_aabb_dict("a", a),
+                    "b": _box_aabb_dict("b", b),
+                    "gap_x_mm": round(gx, 3),
+                    "gap_y_mm": round(gy, 3),
+                    "separate_axis": axis,
+                })
+    out.sort(key=lambda d: d["gap_x_mm"] + d["gap_y_mm"])
+    return out
+
+
 def symbol_overlaps(symbols: List[SymbolBox],
                     text_boxes: List[TextBox],
                     wires: List[Tuple[float, float, float, float]],

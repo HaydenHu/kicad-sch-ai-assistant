@@ -46,6 +46,7 @@ from kipy.proto.common.types import DocumentType  # noqa: E402
 from kipy.proto.schematic.schematic_types_pb2 import (  # noqa: E402
     SchematicLineType,
     SchematicSymbolOrientation,
+    SchematicLabelSpinStyle,
 )
 from kipy.schematic_types import (  # noqa: E402
     Junction,
@@ -1104,7 +1105,9 @@ class SchematicBridge:
         boxes: List[Any] = []
         sch = self._sch()
 
-        def add(tx, x, y, kind, label, owner="", proto_visible=None):
+        def add(tx, x, y, kind, label, owner="", proto_visible=None,
+                angle_override=None, h_align_override=None,
+                v_align_override=None):
             if tx is None:
                 return
             try:
@@ -1120,24 +1123,49 @@ class SchematicBridge:
                 return
             if proto_visible is None and not getattr(at, "visible", True):
                 return
+            angle = (angle_override if angle_override is not None else
+                     float(getattr(getattr(at, "angle", None), "value", 0) or 0))
+            h_align = (h_align_override if h_align_override is not None else
+                       int(getattr(at, "horizontal_alignment", 2)))
+            v_align = (v_align_override if v_align_override is not None else
+                       int(getattr(at, "vertical_alignment", 2)))
             boxes.append(ov.make_textbox(
                 text=value,
                 x_mm=_nm_to_mm(x), y_mm=_nm_to_mm(y),
                 size_mm=_nm_to_mm(getattr(at.size, "x", _mm(1.27))),
-                h_align=int(getattr(at, "horizontal_alignment", 2)),
-                v_align=int(getattr(at, "vertical_alignment", 2)),
-                angle=float(getattr(getattr(at, "angle", None), "value", 0) or 0),
+                h_align=h_align, v_align=v_align, angle=angle,
                 kind=kind, label=label, owner=owner,
             ))
+
+        # Labels: KiCad derives angle + justification from spin_style; the
+        # text.attributes.angle is NOT authoritative for labels (it is even
+        # read-only).  Without this, vertical (UP/BOTTOM) labels are measured
+        # as horizontal and overlap/crowding checks silently miss them.
+        _label_spin = {
+            SchematicLabelSpinStyle.SLSS_LEFT:   (0.0, 3, 3),   # (at x y 180): text extends left
+            SchematicLabelSpinStyle.SLSS_RIGHT:  (0.0, 1, 3),   # (at x y 0): extends right
+            SchematicLabelSpinStyle.SLSS_UP:     (90.0, 2, 2),  # vertical
+            SchematicLabelSpinStyle.SLSS_BOTTOM: (90.0, 2, 2),  # vertical
+        }
 
         # Free text + labels
         for it in sch.get_items():
             t = type(it).__name__
             if t in ("SchematicText", "LocalLabel", "GlobalLabel"):
+                kw = {}
+                if t in ("LocalLabel", "GlobalLabel"):
+                    try:
+                        spin = int(it.spin_style)
+                    except Exception:
+                        spin = 0
+                    if spin in _label_spin:
+                        kw["angle_override"], kw["h_align_override"], \
+                            kw["v_align_override"] = _label_spin[spin]
                 add(getattr(it, "text", None), it.position.x, it.position.y,
                     {"SchematicText": "text", "LocalLabel": "label",
                      "GlobalLabel": "global_label"}[t],
-                    getattr(it.text, "value", "") if hasattr(it, "text") else "")
+                    getattr(it.text, "value", "") if hasattr(it, "text") else "",
+                    **kw)
 
         # Symbol fields (reference / value / footprint)
         for sym in sch.get_symbols():
@@ -1196,6 +1224,12 @@ class SchematicBridge:
                               _nm_to_mm(it.end.x), _nm_to_mm(it.end.y)))
         symbol_pairs = ov.symbol_overlaps(symbols, boxes, wires, min_area=min_area)
 
+        # "Crowding" = text that is visually jammed but whose AABBs do not
+        # strictly intersect (e.g. one axis overlaps by ~0.2 mm while the
+        # other is still ~2 mm apart).  Pure overlap_pairs() misses these;
+        # this is the D3/FLG10, R5/MCU_HOLD, D6/MCU_KEY class of defect.
+        crowd = ov.crowding_pairs(boxes)
+
         all_overlaps = list(pairs) + list(symbol_pairs)
         return {
             "text_items": len(boxes),
@@ -1205,7 +1239,9 @@ class SchematicBridge:
             "symbol_overlaps": len(symbol_pairs),
             "count": len(all_overlaps),
             "overlaps": all_overlaps,
-            "clean": len(all_overlaps) == 0,
+            "crowding_count": len(crowd),
+            "crowding": crowd,
+            "clean": len(all_overlaps) == 0 and len(crowd) == 0,
         }
 
     def _collect_wires(self):
@@ -1409,6 +1445,142 @@ class SchematicBridge:
         remaining = self.check_overlaps()["count"]
         return {"moves": moved, "remaining_overlaps": remaining,
                 "clean": remaining == 0}
+
+    def auto_layout_crowded_fields(
+        self,
+        gap_x: float = 2.0,
+        gap_y: float = 2.0,
+        step_mm: float = 2.54,
+        max_iter: int = 20,
+    ) -> Dict[str, Any]:
+        """Separate text items that are visually crowded but not overlapping.
+
+        Unlike ``auto_fix_overlaps`` (which only nudges free text/labels), this
+        routine also moves *symbol fields* — the D3/FLG10, R5/MCU_HOLD,
+        D6/MCU_KEY class of defect where a field value sits ~2 mm from a
+        neighbouring label/field.  Fields are pinned (``allow_auto_place=False``)
+        so KiCad does not snap them back.
+
+        Movement policy:
+          - Only move a field (net labels must stay snapped to wire endpoints).
+          - If both items are fields, move the VALUE field (reference numbers
+            are the primary identifier and kept stable).
+          - Move along the tighter axis, away from the other box, in grid
+            steps, re-checking after each move so we never overshoot into a
+            new collision.
+        """
+        self._push_undo()
+        from . import overlap as ov
+
+        sch = self._sch()
+        # Map (label, owner) -> the field text object + its symbol, so we can
+        # move it precisely via set_symbol_field.
+        field_map: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+        for sym in sch.get_symbols():
+            try:
+                ref = sym.reference_field.text.value
+            except Exception:
+                continue
+            for fname in ("reference_field", "value_field"):
+                fld = getattr(sym, fname, None)
+                if fld is None:
+                    continue
+                # Key must match _collect_textboxes()'s field label format:
+                # f"{ref}.{fname.split('_')[0]}" (e.g. "R5.value").
+                label = f"{ref}.{fname.split('_')[0]}"
+                field_map[(label, ref)] = (fld, sym)
+
+        def field_of(d):
+            if d.get("kind") != "field" or not d.get("owner"):
+                return None
+            entry = field_map.get((d["label"], d["owner"]))
+            return entry if entry else None  # (fld, sym)
+
+        def crowd_score(crowd):
+            """Lower is better: count + tightness of remaining crowding."""
+            return len(crowd) + sum(
+                max(0.0, c["gap_x_mm"] + 0.5) + max(0.0, c["gap_y_mm"] + 0.5)
+                for c in crowd
+            )
+
+        moves: List[dict] = []
+        for _ in range(max_iter):
+            boxes = self._collect_textboxes()
+            crowd = ov.crowding_pairs(boxes, gap_x, gap_y)
+            if not crowd:
+                break
+            base_score = crowd_score(crowd)
+            c = crowd[0]
+            a, b = c["a"], c["b"]
+
+            fa = field_of(a)
+            fb = field_of(b)
+            if fa is None and fb is None:
+                # No movable field (e.g. label vs label) — can't fix safely.
+                break
+            if fa is not None and fb is not None:
+                # Both fields: prefer moving the VALUE of the non-power one;
+                # keep reference identifiers stable.
+                if a["label"].lower().endswith(".value"):
+                    mentry, other, mlabel = fa, b, a["label"]
+                else:
+                    mentry, other, mlabel = fb, a, b["label"]
+            elif fa is not None:
+                mentry, other, mlabel = fa, b, a["label"]
+            else:
+                mentry, other, mlabel = fb, a, b["label"]
+
+            fld, _sym = mentry
+            which = "value" if mlabel.lower().endswith(".value") else "reference"
+            mowner = mlabel.split(".")[0]
+            cur_x = fld.text.position.x / 1_000_000
+            cur_y = fld.text.position.y / 1_000_000
+
+            # Greedy: try 4 directions, accept the one that lowers the global
+            # crowding score the most.  Only accept strict improvements, so
+            # we can never oscillate back and forth between two positions.
+            best = None
+            for dx, dy in ((0, -step_mm), (0, step_mm),
+                           (-step_mm, 0), (step_mm, 0)):
+                nx, ny = cur_x + dx, cur_y + dy
+                try:
+                    self.set_symbol_field(mowner, which, nx, ny, auto_place=False)
+                    trial = self._collect_textboxes()
+                    tscore = crowd_score(ov.crowding_pairs(trial, gap_x, gap_y))
+                    tov = self.check_overlaps()["count"]
+                except Exception:
+                    tscore, tov = base_score, 99
+                # Reject moves that create a genuine overlap.
+                score = tscore + (100 if tov > 0 else 0)
+                if best is None or score < best[0]:
+                    best = (score, nx, ny, tov)
+                # Restore before trying next direction.
+                try:
+                    self.set_symbol_field(mowner, which, cur_x, cur_y,
+                                          auto_place=False)
+                except Exception:
+                    pass
+            if best is None or best[0] >= base_score:
+                # No direction improves the situation — stop (avoid churn).
+                break
+            _, nx, ny, _ = best
+            try:
+                self.set_symbol_field(mowner, which, nx, ny, auto_place=False)
+            except Exception:
+                break
+            moves.append({"reference": mowner, "field": which,
+                          "x": round(nx, 2), "y": round(ny, 2),
+                          "from": mlabel})
+            time.sleep(0.12)
+
+        rep = self.check_overlaps()
+        return {
+            "moves": len(moves),
+            "details": moves,
+            "remaining_crowding": rep["crowding_count"],
+            "remaining_overlaps": rep["count"],
+            "clean": rep["clean"],
+        }
 
     # ------------------------------------------------------------------ ERC
     def run_erc(self, save_first: bool = True) -> Dict[str, Any]:

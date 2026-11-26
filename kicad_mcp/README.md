@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 53 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 54 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -19,7 +19,7 @@ kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
   bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
   pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
-  server.py       FastMCP 工具定义（stdio / streamable-http，53 工具）
+  server.py       FastMCP 工具定义（stdio / streamable-http，54 工具）
   _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
@@ -71,7 +71,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - **`pcb_`** = 电路板（pcbnew）：封装、走线、过孔、板框
 - **`kicad_status`** = 通用诊断（唯一不带前缀的工具）
 
-## 工具列表（53 个）
+## 工具列表（54 个）
 
 诊断/库：`kicad_status`、`sch_list_symbol_libraries`、`sch_search_symbols`、`sch_get_symbol_pins`、`sch_get_pin_positions`（返回已放置元件每个引脚的**绝对坐标**，含旋转/镜像，可直接传给 `sch_add_wire`；规划连线端点时优先用它，避免 Y 方向和旋转二极管 K/A 判错。`sch_get_symbol_pins` 的偏移直接加到元件坐标即可，不要再翻转 Y）
 
@@ -81,7 +81,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 
 封装分配：`sch_set_symbol_footprint`、`sch_assign_symbol_footprints`、`sch_get_symbol_footprints`；封装查找：`pcb_list_footprint_libraries`、`pcb_search_footprints`
 
-校验：`sch_get_netlist`（先自动保存再取，返回每个网络的 `ref-pin` 成员，来自 kicad-cli 原生网表）、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_check_shortcuts`（导线穿元件体的短路预警，辅助检查可能有拐点误报，需人工确认）、`sch_check_overlaps`、`sch_auto_fix_overlaps`、`sch_run_erc`
+校验：`sch_get_netlist`（先自动保存再取，返回每个网络的 `ref-pin` 成员，来自 kicad-cli 原生网表）、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_check_shortcuts`（导线穿元件体的短路预警，辅助检查可能有拐点误报，需人工确认）、`sch_check_overlaps`、`sch_auto_fix_overlaps`、`sch_run_erc`、`sch_auto_layout_fields`（把"视觉拥挤但未相交"的字段/标签自动挪开，如 value 贴着相邻标签 2mm；只动 value 字段、不动编号，也不动贴线标签）
 
 撤销/重做：`sch_undo`、`sch_redo`、`sch_undo_status`（每个绘制/编辑工具算一步；基于 IPC 的 create/delete 快照，GUI 与 headless 都可用。GUI 重启会重置撤销栈）
 
@@ -92,7 +92,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 ```python
 sch_check_junctions()       # 找出所有漏画 junction 的 T 连接；clean=true 即无漏
 sch_auto_fix_junctions()    # 一次性补齐缺失节点（必要时切分穿线），再验一次 clean
-sch_check_overlaps()        # 文字/符号重叠检测
+sch_check_overlaps()        # 文字/符号重叠 + 拥挤检测；crowding_count=0 才算文字间距合格
 sch_run_erc()               # 最终关：跑 KiCad ERC，clean=true / count=0 才算通过
 ```
 
@@ -147,6 +147,20 @@ sch_auto_fix_overlaps()
 ```
 
 关键点：隐藏字段（footprint/datasheet/电源符号的 Reference）不计入检测；KiCad 10.99 字段的 `text.attributes.visible` 恒为 True，真正的可见性在 `field.proto.visible`。
+
+### 文字"拥挤"检测（未相交但贴太近）
+
+AABB 严格相交检测抓不到"视觉挤在一起"的情况：例如 D3 的数值 `SS34` 与旁边 PWR_FLAG 的 `PWR_FLAG` 仅相距 ~2mm、其中一轴还重叠 0.25mm，但总面积为 0，纯相交检测会误报 clean。`sch_check_overlaps()` 现在同时返回 `crowding_count` / `crowding`，规则为：两个文字框的水平间距与垂直间距都 < 2mm（负间距=该轴重叠，也算）即算拥挤；**同一符号的 ref/value 除外**（KiCad 本就按 2.54mm 上下排布，是正常的）。`clean=true` 现在要求相交与拥挤都为 0。
+
+```python
+r = sch_check_overlaps()
+# r['crowding_count'] == 0 表示没有贴太近的文字
+# r['crowding'] = [{a, b, gap_x_mm, gap_y_mm, separate_axis}, ...]
+
+sch_auto_layout_fields()   # 自动把拥挤的 value 字段沿最空的方向挪开（只动 value，不动编号/贴线标签）
+```
+
+竖排网络标签（spin_style = UP/BOTTOM，如竖直的 MCU_HOLD）的角度此前被当成 0，导致这类拥挤漏报；现已从标签的 `spin_style` 推导正确的角度与对齐，拥挤/重叠检测对竖排标签同样有效。
 
 ### 网络标签自动吸附 + 左右镜像（防止悬空端点和"文字下方没线"）
 
@@ -261,7 +275,7 @@ kicad-cli sch erc <生成的 .kicad_sch>
 python -m kicad_mcp.examples.pcb_rc_filter D:/Documents/KiCad/10.0/projects/pcb_rc_filter.kicad_pcb --headless
 kicad-cli pcb drc <生成的 .kicad_pcb>
 
-# 3. MCP 协议端到端（53 工具：原理图 + PCB）
+# 3. MCP 协议端到端（54 工具：原理图 + PCB）
 python -m kicad_mcp.tests.test_mcp_client
 ```
 
