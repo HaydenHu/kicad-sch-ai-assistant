@@ -368,44 +368,45 @@ class SchAiAssistantDialog(wx.Dialog):
     def _init_ui(self):
         panel = wx.Panel(self)
         main_sizer = wx.BoxSizer(wx.VERTICAL)
-        # Top bar
-        top_bar = wx.BoxSizer(wx.HORIZONTAL)
+        # Top bar — WrapSizer instead of a single BoxSizer row. The 9 controls
+        # need ~950px on one line; in KiCad's narrower side panel they used to
+        # be squashed and overlap. Wrapping onto extra rows keeps every button
+        # fully visible at any width.
+        top_bar = wx.WrapSizer(wx.HORIZONTAL, wx.WRAPSIZER_DEFAULT_FLAGS)
         self.settings_toggle = wx.Button(panel, label=T("settings_btn"), size=(70,28))
         self.settings_toggle.Bind(wx.EVT_BUTTON, self._on_settings)
-        top_bar.Add(self.settings_toggle, 0, wx.RIGHT, 6)
+        top_bar.Add(self.settings_toggle, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.copy_btn = wx.Button(panel, label=T("copy_editor"), size=(150,28))
         self.copy_btn.SetBackgroundColour(wx.Colour(39, 174, 96))  # green
         self.copy_btn.Bind(wx.EVT_BUTTON, self._on_copy_editor)
-        top_bar.Add(self.copy_btn, 0, wx.RIGHT, 6)
+        top_bar.Add(self.copy_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.fp_copy_btn = wx.Button(panel, label=T("copy_fp_editor"), size=(160,28))
         self.fp_copy_btn.SetBackgroundColour(wx.Colour(39, 174, 96))  # green
         self.fp_copy_btn.Bind(wx.EVT_BUTTON, self._on_copy_fp_editor)
-        top_bar.Add(self.fp_copy_btn, 0, wx.RIGHT, 6)
+        top_bar.Add(self.fp_copy_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.save_btn = wx.Button(panel, label=T("save_sym"), size=(120,28))
         self.save_btn.Bind(wx.EVT_BUTTON, self._on_save_sym)
-        top_bar.Add(self.save_btn, 0, wx.RIGHT, 6)
+        top_bar.Add(self.save_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.fp_save_btn = wx.Button(panel, label=T("save_fp"), size=(130,28))
         self.fp_save_btn.Bind(wx.EVT_BUTTON, self._on_save_fp)
-        top_bar.Add(self.fp_save_btn, 0, wx.RIGHT, 6)
+        top_bar.Add(self.fp_save_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.export_btn = wx.Button(panel, label=T("export_json"), size=(100,28))
         self.export_btn.Bind(wx.EVT_BUTTON, self._on_export_json)
-        top_bar.Add(self.export_btn, 0, wx.RIGHT, 6)
+        top_bar.Add(self.export_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         # MCP server control
         self.mcp_btn = wx.Button(panel, label=T("mcp_start"), size=(120,28))
         self.mcp_btn.SetBackgroundColour(wx.Colour(52, 120, 246))  # blue
         self.mcp_btn.SetForegroundColour(wx.Colour(255, 255, 255))
         self.mcp_btn.Bind(wx.EVT_BUTTON, self._on_mcp_toggle)
-        top_bar.Add(self.mcp_btn, 0, wx.RIGHT, 6)
+        top_bar.Add(self.mcp_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.mcp_status = wx.StaticText(panel, label=T("mcp_stopped"))
-        top_bar.Add(self.mcp_status, 0, wx.ALIGN_CENTER_VERTICAL|wx.RIGHT, 6)
+        top_bar.Add(self.mcp_status, 0, wx.RIGHT|wx.BOTTOM|wx.ALIGN_CENTER_VERTICAL, 6)
         # Progress feedback is a spinning animation on the button label itself
-        # (see _mcp_gauge_*): the top bar is already full, a separate gauge
-        # would overlap other controls.
+        # (see _mcp_gauge_*), so no extra gauge control is needed.
         self.mcp_copy_btn = wx.Button(panel, label=T("mcp_copy_cfg"), size=(110,28))
         self.mcp_copy_btn.Bind(wx.EVT_BUTTON, self._on_mcp_copy_cfg)
         self.mcp_copy_btn.Hide()
-        top_bar.Add(self.mcp_copy_btn, 0)
-        top_bar.AddStretchSpacer(1)
+        top_bar.Add(self.mcp_copy_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         main_sizer.Add(top_bar, 0, wx.EXPAND|wx.ALL, 4)
 
         # Splitter
