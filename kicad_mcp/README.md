@@ -119,6 +119,20 @@ auto_fix_overlaps()
 
 关键点：隐藏字段（footprint/datasheet/电源符号的 Reference）不计入检测；KiCad 10.99 字段的 `text.attributes.visible` 恒为 True，真正的可见性在 `field.proto.visible`。
 
+### 网络标签自动吸附（防止悬空端点）
+
+导线末端那个空心小方框表示"悬空未连接"——原因是标签没精确放在导线端点上。`add_label` 默认 `snap=True`：
+
+```python
+# 给导线末端加标签：即使坐标差 1-2mm，也会自动吸附到最近导线端点
+add_label("VOUT", 130.5, 76.2)   # 自动移到端点 (132.08, 76.2)
+
+# 文字自动设为 VA_BOTTOM，显示在导线上方，不会压在线上
+# 不需要精确算端点坐标，也不需要镜像（mirrored 会把字母反转成 TUOV）
+```
+
+规则：标签锚点必须**正好落在导线端点**（不是导线中间），否则 KiCad 显示悬空方框。吸附只认电气导线（`SLT_WIRE`），不认图形线。
+
 ## 封装分配（通过 IPC API）
 
 全部通过 KiCad 原理图 IPC 写入符号的 `Footprint` 字段，不是改文件：

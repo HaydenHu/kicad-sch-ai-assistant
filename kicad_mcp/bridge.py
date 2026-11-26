@@ -676,10 +676,48 @@ class SchematicBridge:
         j.position = _vec(x, y)
         return str(self._sch().create_items(j)[0].id)
 
-    def add_label(self, text: str, x: float, y: float, rotation: int = 0) -> str:
+    def _nearest_wire_endpoint(self, x_mm: float, y_mm: float,
+                               tol_mm: float = 3.0):
+        """Find the nearest electrical wire endpoint within tol_mm.
+
+        Labels must sit exactly ON a wire endpoint to connect; otherwise KiCad
+        shows a dangling end square (the exact VOUT defect).  Returns (x, y)
+        of the nearest endpoint, or None when nothing is close enough.
+        """
+        sch = self._sch()
+        best, best_d = None, tol_mm
+        for it in sch.get_items():
+            if type(it).__name__ != "SchematicLine":
+                continue
+            if int(it.type) != int(SchematicLineType.SLT_WIRE):
+                continue  # graphic lines carry no net
+            for pt in (it.start, it.end):
+                px, py = _nm_to_mm(pt.x), _nm_to_mm(pt.y)
+                d = ((px - x_mm) ** 2 + (py - y_mm) ** 2) ** 0.5
+                if d < best_d:
+                    best, best_d = (px, py), d
+        return best
+
+    def add_label(self, text: str, x: float, y: float, rotation: int = 0,
+                  snap: bool = True) -> str:
+        """Add a local net label at (x, y) mm — connected on the first try.
+
+        With ``snap=True`` (default), the label is moved to the nearest wire
+        endpoint within 3 mm, so it attaches to the wire instead of leaving
+        a dangling-end square.  Text alignment is set so the label renders
+        ABOVE the wire, never on top of it.
+        """
+        # Snap to the nearest electrical wire endpoint to avoid dangling ends.
+        if snap:
+            ep = self._nearest_wire_endpoint(x, y)
+            if ep is not None:
+                x, y = ep
         lbl = LocalLabel()
         lbl.text.value = text
         lbl.position = _vec(x, y)
+        # v=3 (VA_BOTTOM) renders the text above the anchor point (the wire).
+        lbl.text.attributes.vertical_alignment = 3
+        lbl.text.attributes.horizontal_alignment = 1  # left of anchor
         created = self._sch().create_items(lbl)[0]
         return str(created.id)
 

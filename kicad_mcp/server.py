@@ -374,10 +374,16 @@ def add_junction(x: float, y: float) -> str:
 
 
 @mcp.tool()
-def add_label(text: str, x: float, y: float, rotation: int = 0) -> str:
-    """Add a local net label (e.g. 'VCC', 'GND', 'BASE1') at (x, y) mm."""
+def add_label(text: str, x: float, y: float, rotation: int = 0,
+              snap: bool = True) -> str:
+    """Add a local net label (e.g. 'VCC', 'GND', 'BASE1') at (x, y) mm.
+
+    snap=True (default): auto-snap the label onto the nearest wire endpoint
+    within 3mm and place the text above the wire — prevents dangling-end
+    squares and labels sitting on top of wires.
+    """
     try:
-        lid = _get_bridge().add_label(text, x, y, rotation)
+        lid = _get_bridge().add_label(text, x, y, rotation, snap)
         return _ok({"ok": True, "id": lid})
     except Exception as e:
         return _err(e)
