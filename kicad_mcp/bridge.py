@@ -740,7 +740,14 @@ class SchematicBridge:
                     "reference": reference, "pins": []}
 
         proto = target.proto
-        lib_id = f"{proto.lib_id.library_nickname}:{proto.lib_id.entry_name}"
+        # Placed symbols cached from a library often have an EMPTY proto
+        # lib_id (the resolved definition.id is authoritative).  Building
+        # ":" from the empty proto made every pin lookup fail, which in turn
+        # produced false "wire endpoint in body" warnings and broke
+        # add_wire/move_symbol pin snapping.
+        lib_id = str(target.definition.id)
+        if ":" not in lib_id:
+            lib_id = f"{proto.lib_id.library_nickname}:{proto.lib_id.entry_name}"
         sx = target.position.x / 1_000_000
         sy = target.position.y / 1_000_000
         deg = self._SSO_DEG.get(int(proto.transform.orientation), 0)
@@ -897,6 +904,81 @@ class SchematicBridge:
             "issues": in_body + backwards + diagonals,
             "clean": not in_body and not backwards and not diagonals,
         }
+
+    def fix_connector_backwards(self) -> Dict[str, Any]:
+        """Reroute wires that cross a connector body without touching pins.
+
+        Rotating a connector that is already wired is risky (pin coordinates
+        move; mirroring breaks KiCad's pin->wire mapping).  This tool keeps the
+        symbol and BOTH wire endpoints exactly where they are and replaces the
+        straight piercing segment with a 3-segment orthogonal detour around
+        the body.  It is the safe fix for the recurring "J2 backwards" warning.
+        """
+        import re
+        from . import overlap as ov
+
+        self._push_undo()
+        sch = self._sch()
+        comps, pins, wires = self._wiring_context()
+        issues = ov.connector_orientation_issues(comps, pins, wires)
+        if not issues:
+            return {"ok": True, "fixed": 0, "remaining": 0, "clean": True}
+
+        pat = re.compile(r"\(([-\d.]+),([-\d.]+)\)-\(([-\d.]+),([-\d.]+)\)")
+        wire_items = []
+        for it in sch.get_items():
+            if (type(it).__name__ == "SchematicLine"
+                    and int(getattr(it, "type", 0)) == int(SchematicLineType.SLT_WIRE)):
+                wire_items.append(it)
+
+        remove: List[Any] = []
+        create: List[Any] = []
+        changes: List[Dict[str, Any]] = []
+        for iss in issues:
+            ref = iss["reference"]
+            comp = next((c for c in comps if c.label == ref), None)
+            if comp is None or ref not in pins:
+                continue
+            m = pat.search(iss.get("b", {}).get("label", ""))
+            if not m:
+                continue
+            wx1, wy1, wx2, wy2 = map(float, m.groups())
+            wire = next((w for w in wire_items
+                         if w not in remove
+                         and abs(w.start.x / 1e6 - wx1) < 1e-4
+                         and abs(w.start.y / 1e6 - wy1) < 1e-4
+                         and abs(w.end.x / 1e6 - wx2) < 1e-4
+                         and abs(w.end.y / 1e6 - wy2) < 1e-4), None)
+            if wire is None:
+                continue
+            pin = next((p for p in pins[ref] if p["number"] == iss.get("pin")), None)
+            if pin is None:
+                continue
+            pin_pt = (pin["x_mm"], pin["y_mm"])
+            d1 = math.hypot(wx1 - pin_pt[0], wy1 - pin_pt[1])
+            d2 = math.hypot(wx2 - pin_pt[0], wy2 - pin_pt[1])
+            far = (wx2, wy2) if d1 <= d2 else (wx1, wy1)
+            pts = ov.connector_detour_waypoints(pin_pt, far, comp, comps)
+            remove.append(wire)
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                ln = SchematicLine()
+                ln.start = _vec(ax, ay)
+                ln.end = _vec(bx, by)
+                ln.type = SchematicLineType.SLT_WIRE
+                create.append(ln)
+            changes.append({"reference": ref, "pin": pin["number"],
+                            "before": [round(wx1, 3), round(wy1, 3),
+                                       round(wx2, 3), round(wy2, 3)],
+                            "waypoints": [[round(x, 3), round(y, 3)] for x, y in pts]})
+
+        if create:
+            sch.create_items(create)
+        if remove:
+            sch.remove_items(remove)
+        remaining = self.check_wiring()
+        return {"ok": True, "fixed": len(changes), "details": changes,
+                "remaining_backwards": remaining["connector_backwards"],
+                "clean": remaining["connector_backwards"] == 0}
 
     def fix_wire_endpoints(self, auto: bool = True) -> Dict[str, Any]:
         """Snap wire endpoints that sit inside a component body onto the
@@ -1126,6 +1208,61 @@ class SchematicBridge:
     def assign_footprints(self, assignments: Dict[str, str]) -> Dict[str, bool]:
         """Assign several footprints at once, keyed by reference designator."""
         return {ref: self.set_footprint(ref, fp) for ref, fp in assignments.items()}
+
+    def fix_symbol_lib_ids(self) -> Dict[str, Any]:
+        """Repair symbols whose cached library id lost its nickname (``:R_2``).
+
+        Some early placement paths left the instance's ``proto.lib_id`` empty
+        and the cached definition named ``R_2`` / ``PWR_FLAG_1``.  KiCad still
+        draws them, but ERC reports "symbol library '' not found".  This tool
+        maps those names back to the standard library entry (Device:R,
+        power:PWR_FLAG, ...) and writes both the instance id and the cached
+        definition id through IPC.  No pins or wires are touched.
+        """
+        import re
+        self._push_undo()
+        sch = self._sch()
+        known = {
+            "R": "Device", "C": "Device", "L": "Device", "LED": "Device",
+            "D": "Device", "D_Schottky": "Device", "D_Zener": "Device",
+            "PWR_FLAG": "power", "+5V": "power", "+3V3": "power",
+            "GND": "power", "VCC": "power",
+        }
+        all_ids = None
+        changes = []
+        for sym in sch.get_symbols():
+            ref = sym.reference_field.text.value
+            try:
+                lib_id = str(sym.definition.id)
+            except Exception:
+                continue
+            nick, _, name = lib_id.partition(":")
+            if nick:
+                continue
+            base = re.sub(r"_\d+$", "", name)
+            library = known.get(base)
+            if not library:
+                if all_ids is None:
+                    try:
+                        all_ids = self.list_symbols("", limit=100000)
+                    except Exception:
+                        all_ids = []
+                exact = [i for i in all_ids if i.endswith(":" + base)]
+                if len(exact) == 1:
+                    library, base = exact[0].split(":", 1)
+            if not library:
+                continue
+            sym.proto.lib_id.library_nickname = library
+            sym.proto.lib_id.entry_name = base
+            sym.definition.id.library = library
+            sym.definition.id.name = base
+            try:
+                sch.update_items(sym)
+            except (AttributeError, ValueError, NotImplementedError):
+                pass
+            changes.append({"reference": ref, "from": lib_id,
+                            "to": f"{library}:{base}"})
+        return {"ok": True, "fixed": len(changes), "details": changes}
 
     def get_footprints(self) -> Dict[str, str]:
         """Return {reference: footprint lib_id} for all symbols with an assignment."""
@@ -1675,7 +1812,9 @@ class SchematicBridge:
                 continue
             proto = sym.proto
             try:
-                lib = f"{proto.lib_id.library_nickname}:{proto.lib_id.entry_name}"
+                lib = str(sym.definition.id)
+                if ":" not in lib:
+                    lib = f"{proto.lib_id.library_nickname}:{proto.lib_id.entry_name}"
             except Exception:
                 lib = ""
             deg = self._SSO_DEG.get(int(proto.transform.orientation), 0)

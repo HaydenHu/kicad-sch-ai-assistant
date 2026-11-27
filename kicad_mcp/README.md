@@ -1,6 +1,6 @@
 # KiCad 原理图 / PCB MCP Server
 
-基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 61 个工具（原理图 + 封装分配 + PCB）。
+基于 **KiCad 官方 IPC API**（不是文件解析）的原理图与 PCB 绘制 MCP 服务，让 WorkBuddy / DSh / Claude Desktop 等 MCP 客户端通过工具调用在 KiCad 中画原理图和 PCB。全部 63 个工具（原理图 + 封装分配 + PCB）。
 
 ## 版本兼容
 
@@ -19,7 +19,7 @@ kicad_mcp/
   compat.py     版本探测与 MCP 启用门控
   bridge.py       GUI / headless 两种 IPC 连接 + 原理图操作封装
   pcb_bridge.py   PCB 操作封装（继承连接管理，通过 pcbnew IPC 画图）
-  server.py       FastMCP 工具定义（stdio / streamable-http，61 工具）
+  server.py       FastMCP 工具定义（stdio / streamable-http，63 工具）
   _vendor/kipy/   官方 kicad-python（GitLab master，含完整 proto binding）
   examples/astable_blink.py   双三极管多谐振荡器闪灯（ERC 0 违规）
   examples/rs485_auto_transceiver.py  三极管自动收发 RS485（ERC 0 违规）
@@ -71,7 +71,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 - **`pcb_`** = 电路板（pcbnew）：封装、走线、过孔、板框
 - **`kicad_status`** = 通用诊断（唯一不带前缀的工具）
 
-## 工具列表（61 个）
+## 工具列表（63 个）
 
 诊断/库：`kicad_status`、`sch_list_symbol_libraries`、`sch_search_symbols`、`sch_get_symbol_pins`、`sch_get_pin_positions`（返回已放置元件每个引脚的**绝对坐标**，含旋转/镜像，可直接传给 `sch_add_wire`；规划连线端点时优先用它，避免 Y 方向和旋转二极管 K/A 判错。`sch_get_symbol_pins` 的偏移直接加到元件坐标即可，不要再翻转 Y）
 
@@ -82,7 +82,7 @@ WorkBuddy / Claude Desktop 的 MCP 配置示例（stdio）：
 
 封装分配：`sch_set_symbol_footprint`、`sch_assign_symbol_footprints`、`sch_get_symbol_footprints`；封装查找：`pcb_list_footprint_libraries`、`pcb_search_footprints`
 
-校验：`sch_get_netlist`（先自动保存再取，返回每个网络的 `ref-pin` 成员，来自 kicad-cli 原生网表）、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_check_shortcuts`（导线穿元件体的短路预警，辅助检查可能有拐点误报，需人工确认）、`sch_check_overlaps`、`sch_auto_fix_overlaps`、`sch_run_erc`、`sch_auto_layout_fields`（把"视觉拥挤但未相交"的字段/标签自动挪开，如 value 贴着相邻标签 2mm；只动 value 字段、不动编号，也不动贴线标签）、`sch_check_wiring`（布线缺陷：导线端点停在本体内不在引脚、连接器引脚朝里被导线穿框、斜线）、`sch_fix_wire_endpoints`（把停在本体内的端点吸附到最近引脚）、`sch_fix_diagonal_wires`（斜线改正交折线）
+校验：`sch_get_netlist`（先自动保存再取，返回每个网络的 `ref-pin` 成员，来自 kicad-cli 原生网表）、`sch_get_sexp`、`sch_check_junctions`、`sch_auto_fix_junctions`、`sch_check_shortcuts`（导线穿元件体的短路预警，辅助检查可能有拐点误报，需人工确认）、`sch_check_overlaps`、`sch_auto_fix_overlaps`、`sch_run_erc`、`sch_auto_layout_fields`（把"视觉拥挤但未相交"的字段/标签自动挪开，如 value 贴着相邻标签 2mm；只动 value 字段、不动编号，也不动贴线标签）、`sch_check_wiring`（布线缺陷：导线端点停在本体内不在引脚、连接器引脚朝里被导线穿框、斜线）、`sch_fix_wire_endpoints`（把停在本体内的端点吸附到最近引脚）、`sch_fix_diagonal_wires`（斜线改正交折线）、`sch_fix_connector_backwards`（已接线的连接器被导线穿框时，不改符号方向，保持两端引脚不动，把直线改成绕开本体的三段正交折线）、`sch_fix_symbol_lib_ids`（修复 lib_id 丢失库昵称导致的 ERC `符号库 ''` 警告，如 `R_2`→`Device:R`、`PWR_FLAG_1`→`power:PWR_FLAG`）
 
 撤销/重做：`sch_undo`、`sch_redo`、`sch_undo_status`（每个绘制/编辑工具算一步；基于 IPC 的 create/delete 快照，GUI 与 headless 都可用。GUI 重启会重置撤销栈）
 
@@ -103,7 +103,7 @@ sch_run_erc()               # 最终关：跑 KiCad ERC，clean=true / count=0 �
 
 | ERC 报错 | 原因 | 预防 |
 |---|---|---|
-| `当前配置不包含符号库 ''` (lib_symbol_issues) | 符号 lib_id 写成裸名（如 `R_1`）而非 `Device:R` | `sch_place_symbol` 已改为直接写 `sym.proto.lib_id`，不会再产生裸名 |
+| `当前配置不包含符号库 ''` (lib_symbol_issues) | 符号 lib_id 写成裸名（如 `R_1`）而非 `Device:R` | `sch_place_symbol` 已改为直接写 `sym.proto.lib_id`；旧图可执行 `sch_fix_symbol_lib_ids()` 一键修复 |
 
 ## 调整符号字段位置/角度（sch_set_symbol_field）
 

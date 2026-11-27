@@ -300,6 +300,20 @@ def sch_set_symbol_field(
 
 
 @mcp.tool()
+def sch_fix_symbol_lib_ids() -> str:
+    """Repair cached symbol library ids that lost their nickname (e.g. ``:R_2``).
+
+    Fixes the ERC "symbol library '' not found" warning caused by early
+    placement paths, mapping names such as R_2 / PWR_FLAG_1 back to Device:R /
+    power:PWR_FLAG.  Pins and wires are never modified.
+    """
+    try:
+        return _ok(_get_bridge().fix_symbol_lib_ids())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
 def sch_set_symbol_footprint(reference: str, footprint: str) -> str:
     """Assign a footprint lib_id to a placed symbol by reference designator.
 
@@ -428,6 +442,21 @@ def sch_fix_diagonal_wires() -> str:
     """
     try:
         return _ok(_get_bridge().fix_diagonal_wires())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def sch_fix_connector_backwards() -> str:
+    """Reroute wires crossing a connector body WITHOUT rotating the symbol.
+
+    Safe fix for a "backwards" connector that is already wired: both endpoints
+    stay on their pins, the piercing straight segment is replaced by an
+    orthogonal detour around the connector body.  Prefer this over rotation
+    when the netlist already shows the connector pins connected.
+    """
+    try:
+        return _ok(_get_bridge().fix_connector_backwards())
     except Exception as e:
         return _err(e)
 

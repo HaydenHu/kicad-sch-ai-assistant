@@ -211,6 +211,70 @@ def orthogonal_waypoints(
     return cleaned
 
 
+def connector_detour_waypoints(
+    pin: Tuple[float, float],
+    far: Tuple[float, float],
+    body: SymbolBox,
+    components: List[SymbolBox],
+    grid: float = 1.27,
+) -> List[Tuple[float, float]]:
+    """Route a connector pin wire AROUND the connector body.
+
+    ``orthogonal_waypoints`` cannot fix the classic "J2 backwards" case: the
+    pin and the far end are on the same horizontal line, so every L candidate
+    degenerates back into the straight line that pierces the symbol.  Here we
+    force a 3-segment detour over or under (left/right for vertical wires) the
+    offending body, then choose the candidate that crosses the fewest other
+    bodies and is shortest.  Endpoints are unchanged, so connectivity is kept.
+    """
+    px, py = pin
+    fx, fy = far
+    cl, ct, cr, cb = body.aabb()
+
+    def collapse(pts):
+        out = [pts[0]]
+        for p in pts[1:]:
+            if abs(p[0] - out[-1][0]) > 1e-6 or abs(p[1] - out[-1][1]) > 1e-6:
+                out.append(p)
+        return out
+
+    def hits(pts):
+        n = 0
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            for comp in components:
+                if segment_intersects_box(ax, ay, bx, by, comp, margin=0.2):
+                    n += 1
+                l, t, r, b = comp.aabb()
+                l += 0.15; r -= 0.15; t += 0.15; b -= 0.15
+                if l < r and t < b and l < ax < r and t < ay < b:
+                    n += 1
+        return n
+
+    def length(pts):
+        return sum(math.hypot(bx - ax, by - ay)
+                   for (ax, ay), (bx, by) in zip(pts, pts[1:]))
+
+    candidates = []
+    if abs(py - fy) <= 0.6:
+        # Two grid steps clear the connector's reference field, which is
+        # usually drawn immediately above the body (one step is not enough).
+        y_above = math.floor((ct - 2 * grid) / grid) * grid
+        y_below = math.ceil((cb + 2 * grid) / grid) * grid
+        for yd in (y_above, y_below):
+            candidates.append(collapse([(px, py), (px, yd), (fx, yd), (fx, fy)]))
+    elif abs(px - fx) <= 0.6:
+        x_left = math.floor((cl - 2 * grid) / grid) * grid
+        x_right = math.ceil((cr + 2 * grid) / grid) * grid
+        for xd in (x_left, x_right):
+            candidates.append(collapse([(px, py), (xd, py), (xd, fy), (fx, fy)]))
+    else:
+        candidates.append(orthogonal_waypoints(px, py, fx, fy, components))
+
+    if not candidates:
+        return [(px, py), (fx, fy)]
+    return min(candidates, key=lambda pts: (hits(pts), round(length(pts), 3)))
+
+
 def wire_endpoints_in_body(
     components: List[SymbolBox],
     pins_by_ref: dict,
@@ -333,12 +397,12 @@ def connector_orientation_issues(
                         "hint": (f"{ref} pins face into the wire; the wire crosses "
                                  "the symbol body. This is a VISUAL-only warning "
                                  "when the pins are already connected (check "
-                                 "sch_get_netlist first). Re-orienting a connector "
-                                 "that is already wired is risky: rotation moves "
-                                 "pins (use sch_rotate_symbol with attach_wires), "
-                                 "but MIRRORING breaks KiCad's pin->wire mapping — "
-                                 "prefer leaving an electrically-correct connector "
-                                 "as-is over disconnecting it."),
+                                 "sch_get_netlist first). Preferred fix: "
+                                 "sch_fix_connector_backwards reroutes the wire "
+                                 "around the body with both endpoints unchanged. "
+                                 "Re-orienting an already-wired connector is risky: "
+                                 "rotation moves pins, and MIRRORING breaks "
+                                 "KiCad's pin->wire mapping."),
                         "suggested_rotation": 180,
                     })
                     break  # one report per connector is enough
