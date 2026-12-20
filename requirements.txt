@@ -1,6 +1,13 @@
 kicad-python>=0.7.0
 requests>=2.28
-# wxPython is intentionally NOT listed: KiCad creates the plugin venv with
-# --system-site-packages and inherits a working wxPython from the base Python.
-# Installing wxPython into the venv produced incomplete installs (missing
-# wx/core.py -> "No module named wx.core") every time KiCad rebuilt the env.
+# wxPython is intentionally NOT listed here: on KiCad 10.0/10.99 the plugin
+# venv is created with --system-site-packages and inherits a working wxPython
+# from KiCad's bundled Python. Installing wxPython into that venv produced
+# incomplete installs (missing wx/core.py -> "No module named wx.core") every
+# time KiCad rebuilt the env, so it must NOT be added to this file.
+#
+# KiCad 11 is DIFFERENT: its bundled Python 3.14 no longer ships wxPython.
+# If the plugin fails with "ModuleNotFoundError: No module named 'wx'", install
+# it once into the plugin venv (do NOT add it to this file):
+#   <localappdata>/KiCad/11.0/python-environments/com.github.haydenhu.sch-ai-assistant/Scripts/python.exe -m pip install wxPython==4.3.2
+# wxPython 4.3.2 has a cp314 wheel; re-run after KiCad rebuilds the venv.

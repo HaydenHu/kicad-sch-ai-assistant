@@ -87,9 +87,19 @@ KiCad 10+ 插件：AI 驱动的符号引脚助手，从芯片数据手册引脚�
 
 ```
 kicad-python>=0.7.0
-wxPython~=4.2
 requests>=2.28
 ```
+
+wxPython 由 KiCad 插件环境提供，不写入 `requirements.txt`（历史上在 venv 内安装会装坏 `wx/core.py`）：
+
+- **KiCad 10.0/10.99**：插件 venv 以 `--system-site-packages` 继承 KiCad 自带 Python 的 wxPython，无需额外操作。
+- **KiCad 11**：自带 Python 3.14 不再包含 wxPython。若点击按钮报 `ModuleNotFoundError: No module named 'wx'`，手动装一次到插件 venv 即可（有 cp314 轮子）：
+
+  ```
+  %LOCALAPPDATA%\KiCad\11.0\python-environments\com.github.haydenhu.sch-ai-assistant\Scripts\python.exe -m pip install wxPython==4.3.2
+  ```
+
+  KiCad 重建 venv 后需重新执行；不要把 wxPython 加回 `requirements.txt`。
 
 ## 许可证
 
