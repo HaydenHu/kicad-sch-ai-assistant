@@ -93,13 +93,13 @@ requests>=2.28
 wxPython 由 KiCad 插件环境提供，不写入 `requirements.txt`（历史上在 venv 内安装会装坏 `wx/core.py`）：
 
 - **KiCad 10.0/10.99**：插件 venv 以 `--system-site-packages` 继承 KiCad 自带 Python 的 wxPython，无需额外操作。
-- **KiCad 11**：自带 Python 3.14 不再包含 wxPython。若点击按钮报 `ModuleNotFoundError: No module named 'wx'`，手动装一次到插件 venv 即可（有 cp314 轮子）：
+- **KiCad 11**：自带 Python 3.14 不再包含 wxPython。若点击按钮报 `ModuleNotFoundError: No module named 'wx'`，把 wxPython **装一次到 KiCad 基础 Python**（不要装进 venv，也不要加回 `requirements.txt`）：
 
   ```
-  %LOCALAPPDATA%\KiCad\11.0\python-environments\com.github.haydenhu.sch-ai-assistant\Scripts\python.exe -m pip install wxPython==4.3.2
+  "D:\Program Files\KiCad\11.0\bin\python.exe" -m pip install wxPython==4.4.0
   ```
 
-  KiCad 重建 venv 后需重新执行；不要把 wxPython 加回 `requirements.txt`。
+  插件 venv 以 `--system-site-packages` 继承基础 Python，因此这样装**能扛住 KiCad 重建/删除 venv**（装进 venv 会在重建时被清空）。wxPython 4.3.2/4.4.0 均有 cp314 轮子；网络卡住时可用本地 wheel 加 `--no-index` 离线安装。
 
 ## 许可证
 
