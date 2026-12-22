@@ -384,6 +384,18 @@ class SchAiAssistantDialog(wx.Dialog):
         self.fp_copy_btn.SetBackgroundColour(wx.Colour(39, 174, 96))  # green
         self.fp_copy_btn.Bind(wx.EVT_BUTTON, self._on_copy_fp_editor)
         top_bar.Add(self.fp_copy_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
+        # KiCad 11+: place the generated symbol / footprint straight into the
+        # open schematic / PCB editor over the IPC API (no clipboard / paste).
+        self.place_sch_btn = wx.Button(panel, label=T("place_sch"), size=(150,28))
+        self.place_sch_btn.SetBackgroundColour(wx.Colour(230, 126, 34))  # orange
+        self.place_sch_btn.SetForegroundColour(wx.Colour(255, 255, 255))
+        self.place_sch_btn.Bind(wx.EVT_BUTTON, self._on_place_sch)
+        top_bar.Add(self.place_sch_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
+        self.place_pcb_btn = wx.Button(panel, label=T("place_pcb"), size=(130,28))
+        self.place_pcb_btn.SetBackgroundColour(wx.Colour(230, 126, 34))  # orange
+        self.place_pcb_btn.SetForegroundColour(wx.Colour(255, 255, 255))
+        self.place_pcb_btn.Bind(wx.EVT_BUTTON, self._on_place_pcb)
+        top_bar.Add(self.place_pcb_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
         self.save_btn = wx.Button(panel, label=T("save_sym"), size=(120,28))
         self.save_btn.Bind(wx.EVT_BUTTON, self._on_save_sym)
         top_bar.Add(self.save_btn, 0, wx.RIGHT|wx.BOTTOM, 6)
@@ -1102,6 +1114,98 @@ class SchAiAssistantDialog(wx.Dialog):
             self._add_msg("system", T("copied_fp", n=len(fp.pads)))
         except Exception as e:
             wx.MessageBox(str(e), "Error", wx.ICON_ERROR)
+
+    def _set_place_enabled(self, enabled):
+        for name in ("place_sch_btn", "place_pcb_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                try:
+                    if enabled:
+                        btn.Enable()
+                    else:
+                        btn.Disable()
+                    btn.Refresh()
+                except Exception:
+                    pass
+
+    def _run_place_async(self, work, kind):
+        """Run an IPC placement on a worker thread and report on the UI thread."""
+        def runner():
+            try:
+                res = work()
+            except Exception as e:
+                _log(f"[PLACE] {kind} failed: {e}")
+                wx.CallAfter(self._place_done, kind, None, str(e))
+                return
+            wx.CallAfter(self._place_done, kind, res, None)
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _place_done(self, kind, res, error):
+        self._set_place_enabled(True)
+        if error is not None:
+            self._add_msg("system", T("place_failed", e=error))
+            wx.MessageBox(T("place_failed", e=error), T("place_failed_title"),
+                          wx.ICON_ERROR | wx.OK)
+            return
+        if kind == "symbol":
+            msg = T("placed_sym", ref=res.get("reference", ""), x=res.get("x_mm"),
+                    y=res.get("y_mm"), n=res.get("pins"))
+        else:
+            msg = T("placed_fp", name=res.get("name", ""), x=res.get("x_mm"),
+                    y=res.get("y_mm"), n=res.get("pads"))
+        self._add_msg("system", msg)
+
+    def _on_place_sch(self, event):
+        """KiCad 11+: create the generated symbol directly in the open schematic."""
+        pins = self.pin_grid.get_pins()
+        if not pins:
+            wx.MessageBox(T("no_pins_grid"), "Error", wx.ICON_ERROR); return
+        sn = self.sym_name_ctrl.GetValue().strip() or "NEW_CHIP"
+        sn = "".join(c if (c.isalnum() or c in "_-.") else "_" for c in sn)
+        ref = self.ref_prefix_ctrl.GetValue().strip() or "U"
+        try:
+            pin_len = float(self.pin_len_ctrl.GetValue())
+            spacing = float(self.pin_spacing_ctrl.GetValue())
+        except (TypeError, ValueError):
+            pin_len, spacing = 2.54, 2.54
+        self._set_place_enabled(False)
+        self._add_msg("system", T("placing_sym"))
+
+        def work():
+            from kicad_mcp import place_custom
+            return place_custom.place_symbol_in_current_schematic(
+                pins, sn, ref, pin_len, spacing)
+
+        self._run_place_async(work, "symbol")
+
+    def _on_place_pcb(self, event):
+        """KiCad 11+: create the generated footprint directly in the open PCB."""
+        fp = self._get_fp_data()
+        if not fp.pads:
+            wx.MessageBox(T("no_pads_grid"), "Error", wx.ICON_ERROR); return
+        try:
+            bw = float(fp.body_w)
+        except (TypeError, ValueError):
+            bw = 3.0
+        try:
+            bh = float(fp.body_h)
+        except (TypeError, ValueError):
+            bh = 3.0
+        try:
+            cy = float(fp.courtyard)
+        except (TypeError, ValueError):
+            cy = 0.25
+        pads = list(fp.pads)
+        name = fp.name
+        self._set_place_enabled(False)
+        self._add_msg("system", T("placing_fp"))
+
+        def work():
+            from kicad_mcp import place_custom
+            return place_custom.place_footprint_in_current_board(
+                pads, name, bw, bh, cy)
+
+        self._run_place_async(work, "footprint")
 
     def _on_save_fp(self, event):
         fp = self._get_fp_data()

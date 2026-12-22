@@ -1,4 +1,13 @@
-kicad-python>=0.7.0
+# Runtime deps for the plugin venv.
+#
+# kicad-python (PyPI, latest 0.9.3) is intentionally NOT listed: it pins
+# protobuf<6, while the vendored KiCad 11 kipy under kicad_mcp/_vendor/kipy
+# requires protobuf>=7.35.1 (needed for the schematic symbol/footprint
+# placement API). Listing both makes pip fail to resolve, and installing
+# kicad-python alone leaves protobuf too old for the vendored copy.
+protobuf>=7.35.1
+pynng>=0.9.0,<0.10.0
+zstandard>=0.25.0,<0.26.0
 requests>=2.28
 # wxPython is intentionally NOT listed here: on KiCad 10.0/10.99 the plugin
 # venv is created with --system-site-packages and inherits a working wxPython
