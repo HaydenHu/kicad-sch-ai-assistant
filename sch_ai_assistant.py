@@ -973,22 +973,34 @@ def generate_kicad_symbol(
     top_pins = [p for p in pins if p.side == "top"]
     bottom_pins = [p for p in pins if p.side == "bottom"]
 
-    # Calculate body dimensions
-    left_height = (len(left_pins) - 1) * pin_spacing_mm
-    right_height = (len(right_pins) - 1) * pin_spacing_mm
-    body_height = max(left_height, right_height, 2.54)
+    # Estimate text width: KiCad font ~1.1mm per character at 1.27 size
+    FONT_CHAR_WIDTH = 1.1
 
-    top_width = (len(top_pins) - 1) * pin_spacing_mm
-    bottom_width = (len(bottom_pins) - 1) * pin_spacing_mm
-    body_width = max(top_width, bottom_width, 2.54)
+    def _max_text_width(pin_list):
+        return max((len(str(p.name or "")) * FONT_CHAR_WIDTH for p in pin_list), default=0.0)
 
-    # Add margin: at least one pin_spacing extra, minimum 5.08mm
-    body_height = max(body_height + pin_spacing_mm, 5.08)
-    body_width = max(body_width + pin_spacing_mm, 5.08)
+    # Body sizing must leave room for pin names on every side (same layout as
+    # generate_symbol_items), otherwise names collide with pin numbers.
+    left_n = len(left_pins)
+    right_n = len(right_pins)
+    top_n = len(top_pins)
+    bottom_n = len(bottom_pins)
 
-    half_w = body_width / 2.0
-    half_h = body_height / 2.0
-    pin_len = pin_length_mm
+    body_span_y = max(left_n, right_n) * pin_spacing_mm
+    body_span_x = max(top_n, bottom_n) * pin_spacing_mm
+
+    max_left_name_w = _max_text_width(left_pins)
+    max_right_name_w = _max_text_width(right_pins)
+    max_top_name_h = _max_text_width(top_pins)
+    max_bottom_name_h = _max_text_width(bottom_pins)
+
+    total_width = max(body_span_x, 5.08) + max_left_name_w + max_right_name_w + 5.08
+    total_height = max(body_span_y, 5.08) + max_top_name_h + max_bottom_name_h + 5.08
+
+    half_w = _round_grid(total_width / 2.0)
+    half_h = _round_grid(total_height / 2.0)
+    pin_len = _round_grid(pin_length_mm)
+    pin_spacing = _round_grid(pin_spacing_mm)
 
     lines = []
     _I = lambda n, s: (" " * n) + s
@@ -1102,27 +1114,31 @@ def generate_kicad_symbol(
         pl.append(_I(12, ")"))
         return "\n".join(pl)
 
-    # Left side pins (rotation 0 = pointing right from left edge)
+    # Left side pins (rotation 0 = pointing right from left edge), centered
+    left_center_y = ((left_n - 1) / 2.0) * pin_spacing
     for i, pin in enumerate(left_pins):
-        y = half_h - pin_spacing_mm * i
+        y = left_center_y - pin_spacing * i
         x = -(half_w + pin_len)
         lines.append(_pin(pin, x, y, 0))
 
-    # Right side pins (rotation 180 = pointing left from right edge)
+    # Right side pins (rotation 180 = pointing left from right edge), centered
+    right_center_y = ((right_n - 1) / 2.0) * pin_spacing
     for i, pin in enumerate(right_pins):
-        y = half_h - pin_spacing_mm * i
+        y = right_center_y - pin_spacing * i
         x = half_w + pin_len
         lines.append(_pin(pin, x, y, 180))
 
-    # Top side pins (rotation 270 = pointing down from top edge)
+    # Top side pins (rotation 270 = pointing down from top edge), centered
+    top_center_x = ((top_n - 1) / 2.0) * pin_spacing
     for i, pin in enumerate(top_pins):
-        x = -half_w + pin_spacing_mm * i
+        x = top_center_x - pin_spacing * i
         y = half_h + pin_len
         lines.append(_pin(pin, x, y, 270))
 
-    # Bottom side pins (rotation 90 = pointing up from bottom edge)
+    # Bottom side pins (rotation 90 = pointing up from bottom edge), centered
+    bottom_center_x = ((bottom_n - 1) / 2.0) * pin_spacing
     for i, pin in enumerate(bottom_pins):
-        x = -half_w + pin_spacing_mm * i
+        x = bottom_center_x - pin_spacing * i
         y = -(half_h + pin_len)
         lines.append(_pin(pin, x, y, 90))
 
