@@ -1130,6 +1130,12 @@ class SchAiAssistantDialog(wx.Dialog):
 
     def _run_place_async(self, work, kind):
         """Run an IPC placement on a worker thread and report on the UI thread."""
+        # Lower the dialog so the KiCad editor is in front when the placed
+        # item is attached to the mouse cursor (same as the LCSC plugin).
+        try:
+            self.Lower()
+        except Exception:
+            pass
         def runner():
             try:
                 res = work()
@@ -1149,11 +1155,15 @@ class SchAiAssistantDialog(wx.Dialog):
             return
         if kind == "symbol":
             msg = T("placed_sym", ref=res.get("reference", ""), x=res.get("x_mm"),
-                    y=res.get("y_mm"), n=res.get("pins"))
+                    y=res.get("y_mm"), n=res.get("pins"),
+                    lib_id=res.get("lib_id", ""))
         else:
             msg = T("placed_fp", name=res.get("name", ""), x=res.get("x_mm"),
-                    y=res.get("y_mm"), n=res.get("pads"))
+                    y=res.get("y_mm"), n=res.get("pads"),
+                    lib_id=res.get("lib_id", ""))
         self._add_msg("system", msg)
+        if res.get("attached"):
+            self._add_msg("system", T("interactive_hint"))
 
     def _on_place_sch(self, event):
         """KiCad 11+: create the generated symbol directly in the open schematic."""
@@ -1203,7 +1213,7 @@ class SchAiAssistantDialog(wx.Dialog):
         def work():
             from kicad_mcp import place_custom
             return place_custom.place_footprint_in_current_board(
-                pads, name, bw, bh, cy)
+                pads, name, bw, bh, cy, fp_data=fp)
 
         self._run_place_async(work, "footprint")
 

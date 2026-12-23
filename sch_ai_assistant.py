@@ -933,6 +933,7 @@ def _mm_to_kicad(mm: float) -> str:
 
 def _escape_sym_text(text: str) -> str:
     """Escape special characters in KiCad S-expression text."""
+    text = str(text if text is not None else "")
     # Escape backslash, quotes, and braces
     text = text.replace("\\", "\\\\")
     text = text.replace('"', '\\"')
@@ -996,7 +997,7 @@ def generate_kicad_symbol(
     lines.append("(kicad_symbol_lib")
     lines.append(_I(4, "(version 20251024)"))
     lines.append(_I(4, '(generator "kicad_symbol_editor")'))
-    lines.append(_I(4, '(generator_version "10.0")'))
+    lines.append(_I(4, '(generator_version "11.0")'))
 
     # === Main symbol entry ===
     lines.append(_I(4, f'(symbol "{_escape_sym_text(sym_name)}"'))
@@ -1010,8 +1011,6 @@ def generate_kicad_symbol(
     lines.append(_I(8, "(pin_numbers"))
     if not show_pin_numbers:
         lines.append(_I(12, "(hide yes)"))
-    else:
-        lines.append(_I(12, "(size 1.27 1.27)"))
     lines.append(_I(8, ")"))
 
     lines.append(_I(8, "(exclude_from_sim no)"))
@@ -1028,14 +1027,14 @@ def generate_kicad_symbol(
     lines.append(_I(12, f"(at 0 {_mm_to_kicad(ref_y)} 0)"))
     lines.append(_I(12, "(show_name no)"))
     lines.append(_I(12, "(do_not_autoplace no)"))
-    lines.append(_I(12, "(effects (font (size 1.27 1.27))))"))
+    lines.append(_I(12, "(effects (font (size 1.27 1.27)))"))
     lines.append(_I(8, ")"))
 
     lines.append(_I(8, f'(property "Value" "{_escape_sym_text(sym_name)}"'))
     lines.append(_I(12, f"(at 0 {_mm_to_kicad(val_y)} 0)"))
     lines.append(_I(12, "(show_name no)"))
     lines.append(_I(12, "(do_not_autoplace no)"))
-    lines.append(_I(12, "(effects (font (size 1.27 1.27))))"))
+    lines.append(_I(12, "(effects (font (size 1.27 1.27)))"))
     lines.append(_I(8, ")"))
 
     lines.append(_I(8, '(property "Footprint" ""'))
@@ -1043,7 +1042,7 @@ def generate_kicad_symbol(
     lines.append(_I(12, "(show_name no)"))
     lines.append(_I(12, "(do_not_autoplace no)"))
     lines.append(_I(12, "(hide yes)"))
-    lines.append(_I(12, "(effects (font (size 1.27 1.27))))"))
+    lines.append(_I(12, "(effects (font (size 1.27 1.27)))"))
     lines.append(_I(8, ")"))
 
     lines.append(_I(8, '(property "Datasheet" ""'))
@@ -1051,7 +1050,7 @@ def generate_kicad_symbol(
     lines.append(_I(12, "(show_name no)"))
     lines.append(_I(12, "(do_not_autoplace no)"))
     lines.append(_I(12, "(hide yes)"))
-    lines.append(_I(12, "(effects (font (size 1.27 1.27))))"))
+    lines.append(_I(12, "(effects (font (size 1.27 1.27)))"))
     lines.append(_I(8, ")"))
 
     desc = f"AI-generated symbol for {sym_name}"
@@ -1060,7 +1059,7 @@ def generate_kicad_symbol(
     lines.append(_I(12, "(show_name no)"))
     lines.append(_I(12, "(do_not_autoplace no)"))
     lines.append(_I(12, "(hide yes)"))
-    lines.append(_I(12, "(effects (font (size 1.27 1.27))))"))
+    lines.append(_I(12, "(effects (font (size 1.27 1.27)))"))
     lines.append(_I(8, ")"))
 
     # === Unit sub-symbol (body + pins) ===

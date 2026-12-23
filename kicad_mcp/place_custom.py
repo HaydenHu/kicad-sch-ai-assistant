@@ -1,9 +1,13 @@
-"""Place AI-generated symbols/footprints directly into a running KiCad 11 editor.
+"""Place AI-generated symbols/footprints into a running KiCad 11 editor.
 
-KiCad 11's IPC API does NOT expose a "parse S-expression string into items"
-handler in GUI mode, nor a library-table mutation handler.  The reliable path
-is to build the in-memory protobuf objects ourselves and hand them to
-``create_items`` (which IS available).  This module does exactly that.
+Follows the same workflow as the installed LCSC / EasyEDA search plugin:
+  1. Write the generated symbol / footprint into a local KiCad 11 library
+     (``AI_KICAD.kicad_sym`` / ``AI_KICAD.pretty`` under the plugin's KiCad
+     settings directory).
+  2. Register the library in the global ``sym-lib-table`` / ``fp-lib-table``
+     and reload it in the running KiCad instance.
+  3. Place with ``place_symbol_from_library`` / ``place_footprint_from_library``
+     and attach the new item to the mouse cursor for click-to-drop.
 
 Only KiCad 11 (schematic IPC) is supported; callers must gate on that.
 """
@@ -11,8 +15,10 @@ from __future__ import annotations
 
 import math
 import os
+import platform
 import re
 import sys
+import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -509,6 +515,219 @@ def _next_reference(existing: Iterable[str], prefix: str) -> str:
     return f"{prefix}{max_n + 1}"
 
 
+# ---------------------------------------------------------------------------
+# Local KiCad libraries (same layout as the installed LCSC / EasyEDA plugin)
+# ---------------------------------------------------------------------------
+PLUGIN_ID = "com.github.haydenhu.sch-ai-assistant"
+LIB_NICKNAME = "AI_KICAD"
+SYM_LIB_DESCR = "AI Pin Assistant 生成符号库"
+FP_LIB_DESCR = "AI Pin Assistant 生成封装库"
+SYM_LIB_HEADER = (
+    "(kicad_symbol_lib\n"
+    "\t(version 20251024)\n"
+    '\t(generator "kicad_symbol_editor")\n'
+    '\t(generator_version "11.0")\n'
+    ")\n"
+)
+
+
+def _global_config_dir() -> str:
+    env = os.environ.get("KICAD_CONFIG_HOME")
+    if env:
+        return env
+    home = os.path.expanduser("~")
+    if platform.system() == "Windows":
+        return os.path.join(os.environ.get("APPDATA") or home, "kicad", "11.0")
+    if platform.system() == "Darwin":
+        return os.path.join(home, "Library", "Application Support", "kicad", "11.0")
+    return os.path.join(home, ".config", "kicad", "11.0")
+
+
+def _plugin_lib_root(k=None) -> str:
+    base = ""
+    if k is not None:
+        try:
+            base = k.get_plugin_settings_path(PLUGIN_ID) or ""
+        except Exception:
+            pass
+    if not base:
+        base = os.path.join(_global_config_dir(), "plugins", PLUGIN_ID)
+    return os.path.join(base, "ai_kicad")
+
+
+def _safe_lib_name(name: str) -> str:
+    name = (name or "").strip().replace(" ", "_")
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name)
+    return name or "AI_PART"
+
+
+def _matching_paren(text: str, start: int) -> int:
+    """Return the index of the ')' matching the '(' at *start* (S-expr aware)."""
+    depth = 0
+    in_str = False
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _upsert_symbol_in_lib(lib_path: str, sym_name: str, lib_content: str) -> str:
+    """Write `sym_name` into `lib_path`, replacing an existing entry of the same name."""
+    os.makedirs(os.path.dirname(lib_path), exist_ok=True)
+    text = (open(lib_path, encoding="utf-8").read()
+            if os.path.isfile(lib_path) else SYM_LIB_HEADER)
+    m = re.search(r'\(symbol\s+"' + re.escape(sym_name) + r'"', lib_content)
+    if not m:
+        raise PlacementError(f'生成的符号定义缺少 (symbol "{sym_name}")')
+    entry = lib_content[m.start():_matching_paren(lib_content, m.start()) + 1]
+
+    pat = re.compile(r'(?m)^(\s*)\(symbol\s+"' + re.escape(sym_name) + r'"')
+    for hit in pat.finditer(text):
+        start = hit.start(1)
+        open_paren = hit.start(1) + len(hit.group(1))
+        end = _matching_paren(text, open_paren)
+        if end < 0:
+            continue
+        text = text[:start] + "  " + entry + text[end + 1:]
+        break
+    else:
+        idx = text.rfind(")")
+        if idx < 0:
+            text = SYM_LIB_HEADER
+            idx = text.rfind(")")
+        text = text[:idx] + "  " + entry + "\n" + text[idx:]
+
+    tmp = lib_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    os.replace(tmp, lib_path)
+    return lib_path
+
+
+def _write_lib_table_entry(table_path: str, nickname: str, uri: str,
+                           root_tag: str, description: str) -> bool:
+    """Add or update one row in sym-lib-table / fp-lib-table (atomic replace)."""
+    content = (open(table_path, encoding="utf-8").read()
+               if os.path.isfile(table_path) else f"({root_tag}\n)\n")
+    entry = (
+        f'  (lib (name "{nickname}")(type "KiCad")(uri "{uri}")'
+        f'(options "")(descr "{description}"))\n'
+    )
+    row_re = re.compile(
+        r'(?m)^\s*\(lib\s+\(name\s+"' + re.escape(nickname) + r'"\)[^\n]*\n?'
+    )
+    if row_re.search(content):
+        content = row_re.sub(entry, content, count=1)
+    else:
+        idx = content.rfind(")")
+        content = (content[:idx] + entry + content[idx:]
+                   if idx >= 0 else f"({root_tag}\n{entry})\n")
+    os.makedirs(os.path.dirname(table_path), exist_ok=True)
+    tmp = table_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+    os.replace(tmp, table_path)
+    return True
+
+
+def _ensure_library(k, nickname: str, uri: str, is_symbol: bool,
+                    description: str = "AI Pin Assistant") -> None:
+    """Register the library globally and reload it in the running KiCad."""
+    cfg = _global_config_dir()
+    table = os.path.join(cfg, "sym-lib-table" if is_symbol else "fp-lib-table")
+    _write_lib_table_entry(
+        table, nickname, uri.replace("\\", "/"),
+        "sym_lib_table" if is_symbol else "fp_lib_table", description,
+    )
+    try:
+        from kipy.proto.common.types import library_types_pb2 as _lt
+        lt = _lt.LibraryType.LT_SYMBOL if is_symbol else _lt.LibraryType.LT_FOOTPRINT
+        k.reload_library(lt, _lt.LibraryTableScope.LTS_GLOBAL, [nickname])
+    except Exception:
+        pass
+
+
+def _library_ready(k, nickname: str, name: str, is_symbol: bool) -> bool:
+    try:
+        items = (k.get_library_symbols([nickname]) if is_symbol
+                 else k.get_library_footprints([nickname]))
+        target = f"{nickname}:{name}"
+        return any(str(i) == target or getattr(i, "entry_name", "") == name
+                   for i in items)
+    except Exception:
+        return False
+
+
+def _generator_module():
+    try:
+        import sch_ai_assistant
+    except ImportError:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import sch_ai_assistant
+    return sch_ai_assistant
+
+
+def _attach_to_cursor(k, editor, item, context: str, interactive: bool = True,
+                      item_id: Any = None) -> bool:
+    """Select the placed item and enter KiCad's interactive Move mode."""
+    if not interactive:
+        return False
+    try:
+        editor.clear_selection()
+        editor.add_to_selection(item)
+    except Exception:
+        pass
+    attached = False
+    action = ("eeschema.InteractiveMove.move" if context == "schematic"
+              else "pcbnew.InteractiveMove.move")
+    try:
+        resp = k.run_action(action)
+        attached = getattr(resp, "status", 0) == 1
+    except Exception:
+        attached = False
+    if not attached and context == "pcb" and item_id is not None:
+        try:
+            editor.interactive_move(item_id)
+            attached = True
+        except Exception:
+            pass
+    if not attached:
+        try:
+            from kicad_mcp import cursor_attach
+        except ImportError:
+            import cursor_attach
+        try:
+            attached = bool(cursor_attach.attach_to_cursor(context))
+        except Exception:
+            attached = False
+    return attached
+
+
+def _library_restart_hint(kind: str, uri: str) -> PlacementError:
+    return PlacementError(
+        f"已生成并注册 {kind}库（{uri}），但当前 KiCad 进程尚未加载该库。\n"
+        "请完全退出并重新启动 KiCad 11，打开对应的编辑器后再次点击放置按钮（只需一次）。"
+    )
+
+
 def _schematic_place_pos(sch, half_w: float, pin_len: float) -> Tuple[float, float]:
     """Find a free spot: right of every existing symbol, top-aligned on grid."""
     xs: List[float] = []
@@ -538,11 +757,12 @@ def place_symbol_in_current_schematic(
     pin_length_mm: float = 2.54,
     pin_spacing_mm: float = 2.54,
     rotation: int = 0,
+    interactive: bool = True,
 ) -> Dict[str, Any]:
-    """Create the generated symbol and place it into the open schematic.
+    """Write the symbol to the local AI_KICAD library and place it from library.
 
-    Returns a dict with the chosen reference, position (mm) and pin count.
-    Raises PlacementError with a readable message on failure.
+    Uses ``place_symbol_from_library`` and then attaches the new symbol to the
+    mouse cursor (same interactive workflow as the LCSC / EasyEDA plugin).
     """
     pins = list(pins)
     if not pins:
@@ -574,28 +794,47 @@ def place_symbol_in_current_schematic(
 
     pin_len = _round_grid(float(pin_length_mm or 2.54))
     spacing = float(pin_spacing_mm or 2.54)
+    safe = _safe_lib_name(sym_name)
 
-    # First build at the origin to learn the body size, then at the free spot.
+    # 1) Write the KiCad 11 native symbol library file & register it.
+    gen = _generator_module()
+    lib_content = gen.generate_kicad_symbol(
+        safe, ref_prefix, pins, pin_len, spacing
+    )
+    root = _plugin_lib_root(k)
+    lib_path = os.path.join(root, f"{LIB_NICKNAME}.kicad_sym")
+    _upsert_symbol_in_lib(lib_path, safe, lib_content)
+    uri = lib_path.replace("\\", "/")
+    _ensure_library(k, LIB_NICKNAME, uri, True, SYM_LIB_DESCR)
+    if not _library_ready(k, LIB_NICKNAME, safe, True):
+        raise _library_restart_hint("符号", uri)
+
+    # 2) Pick a free spot and place from the library.
     _, info = build_symbol_instance(
-        pins, sym_name, ref, 0.0, 0.0, pin_len, spacing, rotation
+        pins, safe, ref, 0.0, 0.0, pin_len, spacing, rotation
     )
     x, y = _schematic_place_pos(sch, info["half_w_mm"], pin_len)
-    inst, info = build_symbol_instance(
-        pins, sym_name, ref, x, y, pin_len, spacing, rotation
-    )
+    from kipy.geometry import Vector2
+    lib_id = f"{LIB_NICKNAME}:{safe}"
+    pos = Vector2.from_xy_mm(x, y)
     try:
-        from kipy.schematic_types import SchematicSymbolInstance
-        wrapper = SchematicSymbolInstance(inst)
-        created = sch.create_items([wrapper])
+        item = sch.place_symbol_from_library(lib_id, pos, reference=ref)
     except Exception as exc:
-        raise PlacementError("放置到原理图失败。\n" + str(exc))
-    if not created:
-        raise PlacementError("放置到原理图失败：KiCad 未返回创建结果。")
+        # Library table may still be loading asynchronously: reload and retry once.
+        try:
+            _ensure_library(k, LIB_NICKNAME, uri, True, SYM_LIB_DESCR)
+            time.sleep(0.25)
+            item = sch.place_symbol_from_library(lib_id, pos, reference=ref)
+        except Exception as exc2:
+            raise PlacementError("从库放置符号到原理图失败。\n" + str(exc2))
+    attached = _attach_to_cursor(k, sch, item, "schematic", interactive)
     return {
         "ok": True,
         "kind": "symbol",
-        "name": sym_name,
-        "reference": ref,
+        "name": safe,
+        "lib_id": lib_id,
+        "attached": attached,
+        "reference": item.reference,
         "x_mm": round(x, 3),
         "y_mm": round(y, 3),
         "pins": len(pins),
@@ -633,8 +872,14 @@ def place_footprint_in_current_board(
     body_h: float = 3.0,
     pad_to_die: float = 0.25,
     rotation: float = 0.0,
+    interactive: bool = True,
+    fp_data: Any = None,
 ) -> Dict[str, Any]:
-    """Create the generated footprint and place it into the open PCB editor."""
+    """Write the footprint to the local AI_KICAD.pretty library and place it.
+
+    Uses ``place_footprint_from_library`` and attaches the new footprint to the
+    mouse cursor (same interactive workflow as the LCSC / EasyEDA plugin).
+    """
     pads = list(pads)
     if not pads:
         raise PlacementError("没有焊盘数据")
@@ -654,22 +899,57 @@ def place_footprint_in_current_board(
 
     bw = float(body_w or 3.0)
     bh = float(body_h or 3.0)
+    safe = _safe_lib_name(fp_name)
+
+    # 1) Write the standalone .kicad_mod into the AI_KICAD.pretty library.
+    gen = _generator_module()
+    if fp_data is None:
+        fp_data = gen.FootprintData(
+            name=safe, body_w=bw, body_h=bh, pads=pads,
+            courtyard=float(pad_to_die or 0.25),
+        )
+    mod_content = gen.generate_kicad_footprint(fp_data, name=safe)
+    root = _plugin_lib_root(k)
+    fp_dir = os.path.join(root, f"{LIB_NICKNAME}.pretty")
+    os.makedirs(fp_dir, exist_ok=True)
+    mod_path = os.path.join(fp_dir, f"{safe}.kicad_mod")
+    tmp = mod_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(mod_content)
+    os.replace(tmp, mod_path)
+    uri = fp_dir.replace("\\", "/")
+    _ensure_library(k, LIB_NICKNAME, uri, False, FP_LIB_DESCR)
+    if not _library_ready(k, LIB_NICKNAME, safe, False):
+        raise _library_restart_hint("封装", uri)
+
+    # 2) Pick a free spot and place from the library.
     x, y = _board_place_pos(board, bw)
-    inst, info = build_footprint_instance(
-        pads, fp_name, x, y, bw, bh, float(pad_to_die or 0.0), rotation
-    )
+    from kipy.geometry import Angle, Vector2
+    from kipy.proto.board.board_types_pb2 import BoardLayer
+    lib_id = f"{LIB_NICKNAME}:{safe}"
+    pos = Vector2.from_xy_mm(x, y)
+    ori = Angle.from_degrees(float(rotation or 0.0))
     try:
-        from kipy.board_types import FootprintInstance
-        wrapper = FootprintInstance(inst)
-        created = board.create_items([wrapper])
+        item = board.place_footprint_from_library(
+            lib_id, pos, orientation=ori, layer=BoardLayer.BL_F_Cu
+        )
     except Exception as exc:
-        raise PlacementError("放置到 PCB 失败。\n" + str(exc))
-    if not created:
-        raise PlacementError("放置到 PCB 失败：KiCad 未返回创建结果。")
+        try:
+            _ensure_library(k, LIB_NICKNAME, uri, False, FP_LIB_DESCR)
+            time.sleep(0.25)
+            item = board.place_footprint_from_library(
+                lib_id, pos, orientation=ori, layer=BoardLayer.BL_F_Cu
+            )
+        except Exception as exc2:
+            raise PlacementError("从库放置封装到 PCB 失败。\n" + str(exc2))
+    attached = _attach_to_cursor(k, board, item, "pcb", interactive,
+                                 item_id=getattr(item, "id", None))
     return {
         "ok": True,
         "kind": "footprint",
-        "name": fp_name,
+        "name": safe,
+        "lib_id": lib_id,
+        "attached": attached,
         "x_mm": round(x, 3),
         "y_mm": round(y, 3),
         "pads": len(pads),
