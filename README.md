@@ -23,10 +23,10 @@ KiCad 10+ 插件：AI 驱动的符号引脚助手，从芯片数据手册引脚�
 
 ### KiCad 扩展内容管理器（推荐）
 
-1. 从 [Releases](https://github.com/HaydenHu/kicad-sch-ai-assistant/releases) 下载 `sch-ai-assistant.zip`
+1. 从 [Releases](https://github.com/HaydenHu/kicad-sch-ai-assistant/releases) 下载最新版本的 `sch-ai-assistant-<版本>-pcm.zip`
 2. **偏好设置 → 插件** → 勾选 **启用 KiCad API**
 3. **扩展内容管理器 → 从文件安装** → 选择下载的 zip 文件
-4. 重启 KiCad
+4. 重启 KiCad；若提示缺少 `wxPython`，按 [依赖说明](#依赖) 在 KiCad 基础 Python 中安装一次
 5. 在原理图编辑器或符号编辑器中，点击菜单 **文件 → 插件 → AI Pin Assistant**
 
 ## 使用步骤
